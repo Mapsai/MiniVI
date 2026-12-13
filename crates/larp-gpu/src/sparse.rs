@@ -124,6 +124,82 @@ impl Class {
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
+
+    /// Ray-tracing sparse buffers (`Positions` and `Structures`), governed by
+    /// `LARP_RT_DEFER_UNMAP` ([`Defer`]).
+    #[inline]
+    fn rt(self) -> bool {
+        matches!(self, Class::Positions | Class::Structures)
+    }
+}
+
+/// Frames an ended (or deferred) ray-tracing sparse buffer waits past submission
+/// completion before its tiles are unmapped to NULL.
+const DEFER_FRAMES: u64 = 4;
+
+/// Policy for `LARP_RT_DEFER_UNMAP` (adapted from `Alekesiii/JLVI` 0.5.2,
+/// GPL-3.0-or-later): avoids live `UpdateTileMappings(..., NULL)` on active RT
+/// acceleration-structure / position buffers that triggers RTX 40/50 & RDNA
+/// `0x887A0006` / `0x887A0005` device removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Defer {
+    /// `0`/`off`/`false`/`no`: legacy immediate unmap after `IDLE_US` / on drop.
+    Off,
+    /// `1`/`on` (4 frames) or `N >= 2` (clamped `1..=600` frames): wait until
+    /// every submission started at release finishes plus `frames` frames.
+    After { frames: u64 },
+    /// `never`/`jamais` (default): never unmap idle chunks of a live RT buffer;
+    /// ended RT buffers still wait for submission completion + [`DEFER_FRAMES`].
+    Never,
+}
+
+const DEFER_DEFAULT: Defer = Defer::Never;
+
+fn parse_defer(raw: Option<&str>) -> Defer {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFER_DEFAULT;
+    };
+    if v == "0"
+        || v.eq_ignore_ascii_case("off")
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+    {
+        Defer::Off
+    } else if v.eq_ignore_ascii_case("never") || v.eq_ignore_ascii_case("jamais") {
+        Defer::Never
+    } else if v == "1"
+        || v.eq_ignore_ascii_case("on")
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+    {
+        Defer::After { frames: DEFER_FRAMES }
+    } else if let Ok(n) = v.parse::<u64>() {
+        Defer::After { frames: n.clamp(1, 600) }
+    } else {
+        DEFER_DEFAULT
+    }
+}
+
+fn rt_defer_unmap() -> Defer {
+    static MODE: std::sync::OnceLock<Defer> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_defer(std::env::var("LARP_RT_DEFER_UNMAP").ok().as_deref());
+        tracing::info!(?mode, "sparse: RT tile unmap policy (LARP_RT_DEFER_UNMAP)");
+        mode
+    })
+}
+
+impl Defer {
+    /// Whether an RT chunk/buffer released at `(started, frame)` is safe to unmap
+    /// given host `finished` submission count and current `frame`.
+    #[inline]
+    fn ready(self, at: (u64, u64), finished: u64, frame: u64) -> bool {
+        match self {
+            Defer::Off => true,
+            Defer::After { frames } => finished >= at.0 && frame >= at.1.saturating_add(frames),
+            Defer::Never => finished >= at.0 && frame >= at.1.saturating_add(DEFER_FRAMES),
+        }
+    }
 }
 
 /// A reserved buffer, mapped where it is used. Its memory is let go when the last holder drops
@@ -157,10 +233,11 @@ struct Chunk {
     tiles: crate::heaps::Tiles,
     mapped: bool,
     idle_at: Option<u64>,
+    released: Option<(u64, u64)>,
 }
 
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
-/// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
+/// gone; its mapped chunks are mapped to NULL at [`send`] once safe, then it goes.
 struct Entry {
     resource: ID3D12Resource,
     chunk: u64,
@@ -168,6 +245,7 @@ struct Entry {
     class: Class,
     chunks: BTreeMap<u32, Chunk>,
     dead: bool,
+    dead_at: Option<(u64, u64)>,
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
@@ -344,7 +422,15 @@ impl Sparse {
             r.next += 1;
             r.buffers.insert(
                 id,
-                Entry { resource: resource.clone(), chunk, width, class, chunks: BTreeMap::new(), dead: false },
+                Entry {
+                    resource: resource.clone(),
+                    chunk,
+                    width,
+                    class,
+                    chunks: BTreeMap::new(),
+                    dead: false,
+                    dead_at: None,
+                },
             );
             id
         };
@@ -383,11 +469,15 @@ impl Sparse {
             if let Some(k) = entry.chunks.get_mut(&c) {
                 k.users += 1;
                 k.idle_at = None;
+                k.released = None;
                 continue;
             }
             match crate::heaps::tiles(&host.device, self.class.heaps(), self.class.pool(), self.chunk) {
                 Some(tiles) => {
-                    entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+                    entry.chunks.insert(
+                        c,
+                        Chunk { users: 1, tiles, mapped: false, idle_at: None, released: None },
+                    );
                     to_map.insert((self.id, c));
                     HELD[self.class as usize].fetch_add(self.chunk, Ordering::Relaxed);
                 }
@@ -442,6 +532,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
+                entry.dead_at = Some((crate::host::started(), crate::frame::current()));
                 r.dead.push(self.id);
                 PENDING.store(true, Ordering::Release);
                 None
@@ -474,6 +565,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    let defer = rt_defer_unmap();
+    let rt_keep_live = entry.class.rt() && defer == Defer::Never;
+    let release_stamp = (entry.class.rt() && defer != Defer::Off)
+        .then(|| (crate::host::started(), crate::frame::current()));
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -481,7 +576,14 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             continue;
         }
         if k.mapped {
+            if rt_keep_live {
+                // `LARP_RT_DEFER_UNMAP=never`: keep idle RT chunks mapped while
+                // the buffer lives so live acceleration-structure buffers never
+                // see mid-frame `UpdateTileMappings(..., NULL)`.
+                continue;
+            }
             k.idle_at = Some(now);
+            k.released = release_stamp;
             idle.push_back((now, id, c));
             PENDING.store(true, Ordering::Release);
         } else {
@@ -510,10 +612,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    let defer = rt_defer_unmap();
+    let finished = crate::host::finished();
+    let frame = crate::frame::current();
     let idle_us = if crate::cardmem::room() == 0 { IDLE_PRESSURE_US } else { IDLE_US };
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
+    // Whether a chunk of the pieces' buffers is among those mapped or idle-unmapped.
+    let mut geometry_mapped = false;
+    let mut geometry_idle_unmapped = false;
     // Whether any mapping or unmapping is of the pieces' buffers, which the copy queue writes.
     let mut geometry_any = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
@@ -528,7 +634,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
+            geometry_mapped |= e.class == Class::Geometry;
             geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             maps.push(Op {
@@ -540,16 +646,29 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let mut deferred_idle = Vec::new();
         while let Some(&(at, id, c)) = idle.front() {
             if at + idle_us > now {
                 break;
             }
             idle.pop_front();
             let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+            let Some(k_ref) = e.chunks.get(&c).filter(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) else {
                 continue;
+            };
+            if e.class.rt() {
+                if defer == Defer::Never {
+                    continue;
+                }
+                if let Some(released) = k_ref.released
+                    && !defer.ready(released, finished, frame)
+                {
+                    deferred_idle.push((at, id, c));
+                    continue;
+                }
             }
             let Some(k) = e.chunks.remove(&c) else { continue };
+            geometry_idle_unmapped |= e.class == Class::Geometry;
             geometry_any |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -559,7 +678,18 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
+        for item in deferred_idle {
+            idle.push_back(item);
+        }
+        let mut keep_dead = Vec::new();
         for id in std::mem::take(dead) {
+            let ready = buffers.get(&id).is_none_or(|e| {
+                !e.class.rt() || e.dead_at.is_none_or(|at| defer.ready(at, finished, frame))
+            });
+            if !ready {
+                keep_dead.push(id);
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             geometry_any |= e.class == Class::Geometry;
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
@@ -574,15 +704,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
+        *dead = keep_dead;
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
-    // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
-    // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
-    // has writes to it in the air a race (message 1047; issue 698 saw 41 of them before a
-    // page fault on an RX 9070 XT): the graphics queue goes behind the copies sent so far
-    // first. The copy queue only waits for mappings signalled before this, so neither waits
-    // for the other. `LARP_TILES_AFTER_COPIES=0` leaves it out.
-    if geometry_any && (!unmaps.is_empty() || !maps.is_empty()) && tiles_after_copies() {
+    let after_copies = tiles_after_copies();
+    if behind_copies_first(after_copies, !unmaps.is_empty(), !maps.is_empty(), geometry_any) {
         host.tiles_behind_copies();
     }
     if !unmaps.is_empty() {
@@ -591,13 +717,30 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
+    if tiles_fence_after(after_copies, geometry_mapped, geometry_idle_unmapped) {
         host.geometry_tiles_sent();
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Graphics queue orders behind sent copies before any unmapping (of any class,
+/// adapted from `vodka` 0.7.0 / `Alekesiii/JLVI` 0.5.2) and before new geometry
+/// mappings (`larp-amd` `be97eb5`), unless `LARP_TILES_AFTER_COPIES=0`.
+#[inline]
+fn behind_copies_first(after_copies: bool, unmaps: bool, maps: bool, geometry_any: bool) -> bool {
+    after_copies && (unmaps || (geometry_any && maps))
+}
+
+/// Signal the geometry tiles fence after new geometry mappings, and also after
+/// idle geometry unmappings when `LARP_TILES_AFTER_COPIES` is on so a later
+/// copy-queue upload to another chunk of the same reserved buffer does not race
+/// `UpdateTileMappings(..., NULL)`.
+#[inline]
+fn tiles_fence_after(after_copies: bool, geometry_mapped: bool, geometry_idle_unmapped: bool) -> bool {
+    geometry_mapped || (after_copies && geometry_idle_unmapped)
 }
 
 /// Whether the pieces' mappings go behind the copy queue's writes ([`send`]): on unless
@@ -837,5 +980,44 @@ mod geometry_whole_tests {
         assert!(geometry_whole_fits(16_064 << 20));
         assert!(geometry_whole_fits(16_338 << 20));
         assert!(geometry_whole_fits(24 << 30));
+    }
+
+    #[test]
+    fn rt_defer_unmap_parses_defaults_and_overrides() {
+        use super::{Class, DEFER_DEFAULT, DEFER_FRAMES, Defer, parse_defer};
+        assert_eq!(DEFER_DEFAULT, Defer::Never);
+        assert_eq!(parse_defer(None), Defer::Never);
+        assert_eq!(parse_defer(Some("")), Defer::Never);
+        assert_eq!(parse_defer(Some("never")), Defer::Never);
+        assert_eq!(parse_defer(Some(" JAMAIS ")), Defer::Never);
+        assert_eq!(parse_defer(Some("0")), Defer::Off);
+        assert_eq!(parse_defer(Some("off")), Defer::Off);
+        assert_eq!(parse_defer(Some("1")), Defer::After { frames: DEFER_FRAMES });
+        assert_eq!(parse_defer(Some("8")), Defer::After { frames: 8 });
+
+        let after = Defer::After { frames: DEFER_FRAMES };
+        assert!(!after.ready((10, 100), 9, 200));
+        assert!(!after.ready((10, 100), 10, 103));
+        assert!(after.ready((10, 100), 10, 104));
+        assert!(!Defer::Never.ready((10, 100), 9, 1000));
+        assert!(Defer::Never.ready((10, 100), 10, 100 + DEFER_FRAMES));
+        assert!(Defer::Off.ready((10, 100), 0, 0));
+        assert!(Class::Structures.rt() && Class::Positions.rt() && !Class::Geometry.rt());
+    }
+
+    #[test]
+    fn sparse_unmap_orders_behind_copies_and_signals_geometry_fence() {
+        use super::{behind_copies_first, tiles_fence_after};
+        assert!(behind_copies_first(true, true, false, false));
+        assert!(behind_copies_first(true, true, false, true));
+        assert!(behind_copies_first(true, false, true, true));
+        assert!(!behind_copies_first(true, false, true, false));
+        assert!(!behind_copies_first(false, true, true, true));
+
+        assert!(tiles_fence_after(true, true, false));
+        assert!(tiles_fence_after(false, true, false));
+        assert!(tiles_fence_after(true, false, true));
+        assert!(!tiles_fence_after(false, false, true));
+        assert!(!tiles_fence_after(true, false, false));
     }
 }
