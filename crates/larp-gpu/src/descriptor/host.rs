@@ -24,7 +24,7 @@ const SHIFT_STRUCTURE: u32 = 0x80;
 const _: () = assert!(SHIFT_STRUCTURE == larp_shader::emit::SHIFT_STRUCTURE);
 
 const MADE_STRIPES: usize = 64;
-const KEPT_STRIPES: usize = 64;
+pub(super) const KEPT_STRIPES: usize = 64;
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -141,7 +141,7 @@ pub(crate) struct HostHeap {
 /// no record has (generation 0, which no record of a table entry carries
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
-const REMADE_AWAY: u64 = u32::MAX as u64;
+pub(super) const REMADE_AWAY: u64 = u32::MAX as u64;
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1530,6 +1530,69 @@ impl HostHeap {
         }
         self.keep(index, None);
         self.set_shift(index, 0);
+    }
+
+    /// Incrementally reclaims standing title slots in `kept[stripe_idx]` whose
+    /// `VIEWS` table entry has already ended via [`super::forget`] (destroyed
+    /// `Resource` objects that the title neither freed nor overwrote in the
+    /// bindless heap). Lock order matches [`HostHeap::make_from`] strictly:
+    /// snapshot & drop `kept`, filter via `VIEWS`, then acquire `made_locks`
+    /// before re-verifying the live record and calling [`HostHeap::unmake`]
+    /// (which nulls the descriptor and retires the old `ID3D12Resource` behind
+    /// GPU fence completion).
+    pub(crate) fn sweep_stale_kept_stripe(&self, stripe_idx: usize, handle: impl Fn(u32) -> u64) -> usize {
+        if self.sampler || self.kept.is_empty() {
+            return 0;
+        }
+        let mut candidates = Vec::new();
+        {
+            let map = self.kept[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                return 0;
+            }
+            for &index in map.keys() {
+                if index >= self.count {
+                    continue;
+                }
+                let key = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+                if super::is_table_entry_key(key) {
+                    candidates.push((index, key));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return 0;
+        }
+        super::filter_ended_table_entries(&mut candidates);
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut reclaimed = 0usize;
+        for (index, expected_key) in candidates {
+            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != expected_key {
+                continue;
+            }
+            let slot_handle = handle(index);
+            let [tag, i, generation] = super::read_record::<3>(slot_handle);
+            // If the title already wrote a new live view into this slot before
+            // mirroring caught up, leave it untouched.
+            if tag == VIEW_TAG && view_at(i, generation).is_some() {
+                continue;
+            }
+            // Keep slots held back by `slotfree` / `texevents` for in-flight lists.
+            if crate::texevents::freed_held(slot_handle, None, false) {
+                continue;
+            }
+            self.unmake(index);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(slot_handle);
+            reclaimed += 1;
+        }
+        reclaimed
     }
 
     /// The title slots that hold buffer views.

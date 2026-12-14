@@ -1000,6 +1000,15 @@ Upstream Foundations & Attributions
     - Contributions (`v2.2.0` NVIDIA tiled-shadow classifier fix):
       * `skuza-oss/vodka#1159` (`18918459`): Gate `R32_UINT` `uint_buffer` lowering for the three shadow/raster classifier shaders (`0x9991e29feaa26e3e`, `0x67353810417f6c19`, `0x4e9b58cc637d9272`) to AMD hosts by default with `LARP_CLASSIFIER_UINT=0|1` override (`crates/larp-shader/src/emit/by_hash.rs`, `crates/larp-shader/src/lib.rs`, `docs/environment-variables.md`).
 
+49. Kosko4578/yotikz (`a6314dff`) and Praisser/DarlingLucia (`25e83af6`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/Kosko4578/yotikz
+      * https://github.com/Praisser/DarlingLucia
+    - Contributions (`v2.2.1` zero-shader-cache 6-core streaming, submission-alloc & VRAM batch):
+      * `Kosko4578/yotikz@a6314dff`: Run DirectStorage decompression/detiling workers at `THREAD_PRIORITY_BELOW_NORMAL` by default (`LARP_DSTORAGE_PRIORITY=below|normal|lowest`) so streaming bursts yield to ready title recording threads on 6-core CPUs (`crates/larp-hle/src/modules/dstorage.rs`, `docs/environment-variables.md`).
+      * `Praisser/DarlingLucia@25e83af6`: Eliminate per-command-list temporary `Vec` allocations when gathering `backs` and `writes` during submission preparation (`crates/larp-gpu/src/host.rs`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 

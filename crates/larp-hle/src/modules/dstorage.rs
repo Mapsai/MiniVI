@@ -700,18 +700,50 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// Keeps DirectStorage decompression workers at `THREAD_PRIORITY_NORMAL` (0)
-/// so Windows never starves animation/world/map decompression behind normal-
-/// priority game or layer threads on 6-core CPUs.
+/// Parses `LARP_DSTORAGE_PRIORITY` into the Windows thread priority for
+/// DirectStorage decompression workers (adapted from `Kosko4578/yotikz@a6314dff`,
+/// GPL-3.0-or-later). Defaults to `THREAD_PRIORITY_BELOW_NORMAL` (`-1`) so ready
+/// title recording threads preempt streaming/detiling bursts immediately on 6-core
+/// CPUs; `0`/`normal` keeps `THREAD_PRIORITY_NORMAL`, `lowest` uses
+/// `THREAD_PRIORITY_LOWEST`.
+#[cfg(windows)]
+fn parse_worker_priority(raw: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+    };
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "normal") => THREAD_PRIORITY_NORMAL,
+        Some("lowest") => THREAD_PRIORITY_LOWEST,
+        _ => THREAD_PRIORITY_BELOW_NORMAL,
+    }
+}
+
+#[cfg(windows)]
+fn worker_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let prio = parse_worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
+        tracing::info!(
+            priority = prio,
+            "dstorage: worker thread priority (LARP_DSTORAGE_PRIORITY; default below-normal)"
+        );
+        prio
+    })
+}
+
+/// Sets the DirectStorage decompression worker's thread priority (below-normal
+/// by default via `LARP_DSTORAGE_PRIORITY`) so streaming/detiling bursts yield
+/// immediately to ready title recording threads on 6-core/12-thread CPUs.
 #[cfg(windows)]
 fn init_worker_priority() -> i32 {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority,
     };
+    let target = worker_priority();
     // SAFETY: `GetCurrentThread` returns a valid pseudo-handle for this thread.
     unsafe {
         let current = GetCurrentThread();
-        let _ = SetThreadPriority(current, THREAD_PRIORITY_NORMAL);
+        let _ = SetThreadPriority(current, target);
         GetThreadPriority(current)
     }
 }
@@ -2418,13 +2450,19 @@ mod queue_tests {
 
     #[cfg(windows)]
     #[test]
-    fn decompression_worker_runs_at_normal_priority() {
+    fn decompression_worker_priority_defaults_below_normal_and_parses_overrides() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
+        };
+        assert_eq!(parse_worker_priority(None), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_worker_priority(Some("below")), THREAD_PRIORITY_BELOW_NORMAL);
+        assert_eq!(parse_worker_priority(Some("0")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_worker_priority(Some("normal")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(parse_worker_priority(Some("LOWEST")), THREAD_PRIORITY_LOWEST);
+
         let prio = std::thread::spawn(init_worker_priority)
             .join()
             .expect("worker priority probe thread panicked");
-        assert_eq!(
-            prio,
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
-        );
+        assert_eq!(prio, worker_priority());
     }
 }
