@@ -98,6 +98,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
+    /// whole by `draw::State::heap_buffers`; `0` means never refreshed
+    /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
+    whole_at: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -232,6 +236,23 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+const CARD_MOST_4K_TIGHT: u64 = 64 << 20;
+const WINDOW_MAPPED_MOST_4K_TIGHT: u64 = 0;
+const COPY_TIGHT_UNDER: u64 = 9 << 30;
+const COPY_4K_PIXELS: u64 = 4_000_000;
+
+fn is_tight_4k_card() -> bool {
+    crate::pager::resolved_output_pixels() > COPY_4K_PIXELS
+        && crate::cardmem::figures().is_some_and(|f| f.budget > 0 && f.budget < COPY_TIGHT_UNDER)
+}
+
+fn effective_card_most() -> u64 {
+    if is_tight_4k_card() { CARD_MOST_4K_TIGHT } else { CARD_MOST }
+}
+
+fn effective_window_mapped_most() -> u64 {
+    if is_tight_4k_card() { WINDOW_MAPPED_MOST_4K_TIGHT } else { WINDOW_MAPPED_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -257,6 +278,15 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// Live card-copy, hash-twin, and mapped-window bytes for `LARP_VRAM_BREAKDOWN`.
+pub(crate) fn card_copy_stats() -> [u64; 3] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        MAPPED[0].load(Ordering::Relaxed),
+    ]
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more).
@@ -269,7 +299,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, effective_card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -383,8 +413,13 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let limit = effective_window_mapped_most();
+    if limit == 0 {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -411,15 +446,36 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
-pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+/// Registers `shadow` in `carded` while pruning any previously dropped entries.
+fn note_carded_in<T>(carded: &Mutex<Vec<std::sync::Weak<T>>>, shadow: &Arc<T>) {
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
+    carded.retain(|weak| weak.strong_count() > 0);
+    carded.push(Arc::downgrade(shadow));
+}
+
+fn card_dirty_from<T>(
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    mut take_dirty: impl FnMut(&T) -> Vec<(usize, usize)>,
+) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
     carded.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
-        let ranges = shadow
+        let ranges = take_dirty(&shadow);
+        if !ranges.is_empty() {
+            out.push((shadow, joined(ranges)));
+        }
+        true
+    });
+    out
+}
+
+pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    card_dirty_from(&CARDED, |shadow| {
+        shadow
             .card
             .as_ref()
             .map(|c| {
@@ -430,13 +486,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
                 ranges
             })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
-        }
-        true
-    });
-    out
+            .unwrap_or_default()
+    })
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -1820,29 +1871,59 @@ pub(crate) fn let_go_idle() {
     let_go_idle_with(crate::host::now_ms(), crate::host::available_physical_ram());
 }
 
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Groups retired items into `<= IDLE_SHADOW_BATCH_BYTES` chunks so `retire_release`
+/// locks are amortized while oversized evictions stay bounded in `bury`.
+fn batch_shadow_chunks<T>(
+    items: Vec<T>,
+    len_of: impl Fn(&T) -> u64,
+    mut emit: impl FnMut(usize, Vec<T>),
+) {
+    let mut batch: Vec<T> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && batch_bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(batch_bytes, std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(batch_bytes, batch);
+    }
+}
+
 /// Inner implementation of [`let_go_idle`] accepting explicit clock and
 /// available-RAM inputs for deterministic unit testing.
 fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let loose_non_empty = !LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    let gone: Vec<Arc<Shadow>> = if !loose_non_empty {
+        Vec::new()
+    } else {
+        // Query memory figures outside `LOOSE.lock()` so we never hold the
+        // lock across DXGI/cardmem queries.
+        let mut idle_ms = crate::host::ram_idle_ms(avail);
+        if let Some(f) = crate::cardmem::figures()
+            && f.budget > 0
+        {
+            let threshold_80 = f.budget / 10 * 8;
+            let threshold_90 = f.budget / 10 * 9;
+            if f.used >= threshold_90 || f.used > f.target() {
+                idle_ms = idle_ms.min(250);
+            } else if f.used >= threshold_80 {
+                idle_ms = idle_ms.min(500);
+            }
+        }
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
             Vec::new()
         } else {
-            let mut idle_ms = crate::host::ram_idle_ms(avail);
-            if let Some(f) = crate::cardmem::figures()
-                && f.budget > 0
-            {
-                let threshold_80 = f.budget / 10 * 8;
-                let threshold_90 = f.budget / 10 * 9;
-                if f.used >= threshold_90 || f.used > f.target() {
-                    idle_ms = idle_ms.min(250);
-                } else if f.used >= threshold_80 {
-                    idle_ms = idle_ms.min(500);
-                }
-            }
             let idle: Vec<(u64, u64)> = map
                 .iter()
                 .filter(|(_, s)| {
@@ -1863,19 +1944,20 @@ fn let_go_idle_with(now_ms: u64, avail: Option<u64>) {
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
-    }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+        for shadow in &gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        }
+        // Hand off release-only Shadow drops in <=16 MiB batches to bounded
+        // larp-reaper once in-flight submissions complete (never blocks submit).
+        batch_shadow_chunks(gone, |s| s.len, |batch_bytes, batch| {
+            crate::host::retire_release(batch_bytes, batch);
+        });
     }
 
     // Prune dead Weak<Shadow> entries from CARDED even when card_dirty is inactive,
     // so dead control blocks and backing Vec capacity do not accumulate indefinitely.
-    {
-        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|w| w.strong_count() > 0);
         let target = carded.len().saturating_add(64);
         if carded.capacity() > carded.len().saturating_mul(4).saturating_add(256) {
@@ -1985,7 +2067,14 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether this unwatched copy is due for its once-per-frame whole refresh
+    /// at `frame`, atomically advancing its monotonic stamp when admitted.
+    pub(crate) fn whole_due(&self, frame: u64) -> bool {
+        advance_whole_stamp(&self.whole_at, frame)
+    }
+
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2158,6 +2247,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -3700,9 +3790,9 @@ impl Shadow {
     }
 }
 
-struct Entry {
+struct Entry<S = Arc<Shadow>> {
     end: u64,
-    shadow: Option<Arc<Shadow>>,
+    shadow: Option<S>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
     taken: bool,
@@ -3947,9 +4037,13 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
-            told = told.max(old.end);
-        }
+        insert_entry(
+            &mut map,
+            (start, resource),
+            Entry { end, shadow: None, taken, upload, object },
+            &mut told,
+            &mut stale,
+        );
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
         // other change is: no find sees the new map with the old count.
@@ -4327,14 +4421,50 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
-pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+fn insert_entry<S>(
+    map: &mut BTreeMap<(u64, usize), Entry<S>>,
+    key: (u64, usize),
+    entry: Entry<S>,
+    told: &mut u64,
+    stale: &mut Vec<S>,
+) {
+    if let Some(old) = map.insert(key, entry) {
+        *told = (*told).max(old.end);
+        stale.extend(old.shadow);
     }
+}
+
+fn unregister_from<'a, S: 'a>(
+    lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
+    resource: usize,
+    start: u64,
+    on_change: impl FnOnce(u64, u64),
+    retire: impl FnOnce(S),
+) {
+    let gone = {
+        let mut map = lock();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            on_change(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        retire(shadow);
+    }
+}
+
+/// The title released it; lists that still hold its copy keep it alive, and
+/// any copy still stored in the table is retired outside `BUFFERS.write()`.
+pub(crate) fn unregister(resource: usize, start: u64) {
+    unregister_from(
+        buffers_mut,
+        resource,
+        start,
+        crate::descriptor::stage::changed,
+        crate::host::retire,
+    );
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -4420,22 +4550,95 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// A committed buffer of `bytes` zeros in `pool`, named `what`: what nothing writes
+/// and a shader reads in place of a view the title did not give. Its GPU
+/// address and the buffer, or `None` if it could not be made
+/// (adapted from upstream `larpcity/larp#6324`, credit ZerefDragnee1l, GPL-3.0-or-later).
+fn zeros_of(
+    bytes: u64,
+    pool: crate::hostmem::Pool,
+    what: &'static str,
+) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
+/// The value of `cell`, which `make` makes at the first ask that succeeds. A failed make (a
+/// buffer the host could not allocate under pressure) is not kept: a later ask makes again, but
+/// not within the `frame` it failed in (`failed` holds that frame plus one), as every draw of a
+/// frame asks. Two asks racing may both make; one value is kept and the other dropped unused.
+pub(crate) fn kept_once<'a, T>(
+    cell: &'a std::sync::OnceLock<T>,
+    failed: &std::sync::atomic::AtomicU64,
+    frame: u64,
+    make: impl FnOnce() -> Option<T>,
+) -> Option<&'a T> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    if failed.load(Relaxed) == frame.saturating_add(1) {
+        return None;
+    }
+    let Some(made) = make() else {
+        failed.store(frame.saturating_add(1), Relaxed);
+        return None;
+    };
+    Some(cell.get_or_init(|| made))
+}
+
+/// A buffer of zeros of 64 KiB, that nothing writes: what a root view at a
+/// null address reads ([`NULL_PAGE`]), and the most a constant buffer view
+/// can reach. Made at the first ask that can ([`kept_once`]). Its GPU
+/// address, or `None` if this ask could not make it.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
-        .as_ref()
-        .map(|z| z.1)
+    zeros_made().map(|z| z.1)
+}
+
+/// [`zeros`]'s buffer: a copy source of up to 64 KiB of zeros
+/// (`crate::host::HostList::card_constants_padded`).
+pub(crate) fn zeros_buffer() -> Option<&'static ID3D12Resource> {
+    zeros_made().map(|z| &z.0)
+}
+
+fn zeros_made() -> Option<&'static (ID3D12Resource, u64)> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(
+            NULL_PAGE,
+            crate::hostmem::Pool::Copies,
+            "zeros for views at a null address",
+        )
+    })
+}
+
+/// The bytes of a table the shaders index by a view heap slot
+/// (`larp_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for each of
+/// the [`larp_shader::emit::SLOT_STRIDES_COUNT`] slots a shader can name.
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros that nothing writes, made at the first ask that can
+/// ([`kept_once`]):
+/// what a shader that picks buffers by view heap slot reads when no view
+/// heap is bound, for the stride and the shift of every slot it can name
+/// (a root view has no size, so a shorter buffer is read past its end).
+/// Its GPU address, or `None` if this ask could not make it.
+pub(crate) fn heap_table_zeros() -> Option<u64> {
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    kept_once(&ZEROS, &FAILED, crate::frame::current(), || {
+        zeros_of(
+            HEAP_TABLE_BYTES,
+            crate::hostmem::Pool::Bind,
+            "zeros for the tables of a view heap that is not set",
+        )
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -4866,6 +5069,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
         };
+        // Register carded copies before publishing `entry.shadow` so concurrent
+        // `card_dirty` sweeps cannot miss dirty ranges written right after `drop(map)`.
+        if copy.card.is_some() {
+            note_carded_in(&CARDED, &copy);
+        }
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
@@ -4936,9 +5144,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
@@ -5323,10 +5528,35 @@ mod window_reach_tests {
     }
 }
 
+/// Advances a monotonic frame gate where `0` means never run and `frame + 1`
+/// stamps `frame`, admitting only strictly newer frames even under
+/// out-of-order concurrent arrivals (e.g. `11, 10, 11`).
+fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
+}
+
 #[cfg(test)]
 mod leak_bound_tests {
-    use super::trim_snapshot_pool;
+    use super::{advance_whole_stamp, trim_snapshot_pool};
     use crate::watch::PAGE;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
+        let whole_at = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
+
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, 0));
+    }
 
     #[test]
     fn snapshot_pool_trims_to_budget_when_idle_or_pressured() {
@@ -5660,5 +5890,252 @@ mod leak_bound_tests {
         assert_eq!(p3.passed, 32);
         assert_eq!(p3.walked, 32);
         assert_eq!(p3.runs, vec![(dirty_page * PAGE, (dirty_page + 1) * PAGE)]);
+    }
+}
+
+#[cfg(test)]
+mod let_go_idle_tests {
+    use super::*;
+
+    #[test]
+    fn batch_shadow_chunks_caps_batches_at_16mib_and_preserves_all_items() {
+        let mut empty_out: Vec<(usize, Vec<u64>)> = Vec::new();
+        batch_shadow_chunks(Vec::<u64>::new(), |&x| x, |b, items| empty_out.push((b, items)));
+        assert!(empty_out.is_empty());
+
+        // 5 items of 6 MiB each -> chunks of [12 MiB, 12 MiB, 6 MiB].
+        const MIB: u64 = 1024 * 1024;
+        let items = vec![6 * MIB, 6 * MIB, 6 * MIB, 6 * MIB, 6 * MIB];
+        let mut batches = Vec::new();
+        batch_shadow_chunks(items, |&x| x, |b, v| batches.push((b, v)));
+        assert_eq!(
+            batches,
+            vec![
+                (12 * MIB as usize, vec![6 * MIB, 6 * MIB]),
+                (12 * MIB as usize, vec![6 * MIB, 6 * MIB]),
+                (6 * MIB as usize, vec![6 * MIB]),
+            ]
+        );
+
+        // An oversized > 16 MiB item becomes its own solo batch without splitting peers.
+        let mixed = vec![4 * MIB, 20 * MIB, 8 * MIB, 8 * MIB];
+        let mut mixed_batches = Vec::new();
+        batch_shadow_chunks(mixed, |&x| x, |b, v| mixed_batches.push((b, v)));
+        assert_eq!(
+            mixed_batches,
+            vec![
+                (4 * MIB as usize, vec![4 * MIB]),
+                (20 * MIB as usize, vec![20 * MIB]),
+                (16 * MIB as usize, vec![8 * MIB, 8 * MIB]),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, RwLock};
+
+    use super::{Entry, insert_entry, unregister_from};
+
+    struct TrackDrop(Arc<AtomicBool>);
+
+    impl Drop for TrackDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_entry(end: u64, shadow: Option<TrackDrop>) -> Entry<TrackDrop> {
+        Entry { end, shadow, taken: false, upload: false, object: None }
+    }
+
+    #[test]
+    fn unregister_retires_shadow_after_releasing_buffers_lock() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let table = RwLock::new(BTreeMap::from([(
+            (0x1000, 0x2000),
+            test_entry(0x1400, Some(TrackDrop(Arc::clone(&dropped)))),
+        )]));
+
+        let mut changed_range = None;
+        let mut retired = None;
+        unregister_from(
+            || table.write().unwrap(),
+            0x2000,
+            0x1000,
+            |start, end| {
+                assert!(
+                    table.try_read().is_err(),
+                    "stage::changed must still run while BUFFERS write lock is held"
+                );
+                assert!(!dropped.load(Ordering::SeqCst), "shadow must not drop under BUFFERS write lock");
+                changed_range = Some((start, end));
+            },
+            |shadow| {
+                assert!(
+                    table.try_write().is_ok(),
+                    "BUFFERS write lock must be released before retiring shadow"
+                );
+                assert!(!dropped.load(Ordering::SeqCst), "shadow must reach retire alive");
+                retired = Some(shadow);
+            },
+        );
+
+        assert_eq!(changed_range, Some((0x1000, 0x1400)));
+        assert!(retired.is_some());
+        assert!(table.read().unwrap().is_empty());
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(retired);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn insert_entry_collects_replaced_shadow_for_retirement() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut map = BTreeMap::from([(
+            (0x4000, 0x5000),
+            test_entry(0x4800, Some(TrackDrop(Arc::clone(&dropped)))),
+        )]);
+        let mut told = 0x4400;
+        let mut stale = Vec::new();
+
+        insert_entry(&mut map, (0x4000, 0x5000), test_entry(0x4400, None), &mut told, &mut stale);
+
+        assert_eq!(told, 0x4800);
+        assert_eq!(stale.len(), 1);
+        assert!(!dropped.load(Ordering::SeqCst), "replaced shadow must not drop inline under BUFFERS.write()");
+        drop(stale);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(test)]
+mod carded_tests {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, RwLock, Weak};
+    use std::thread;
+
+    use super::{Entry, card_dirty_from, note_carded_in};
+
+    #[derive(Default)]
+    struct MockCard {
+        dirty: Mutex<Vec<(usize, usize)>>,
+    }
+
+    fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {
+        std::mem::take(&mut *card.dirty.lock().unwrap())
+    }
+
+    #[test]
+    fn note_carded_and_card_dirty_prune_dropped_losers_and_coalesce_ranges() {
+        let carded: Mutex<Vec<Weak<MockCard>>> = Mutex::new(Vec::new());
+        let loser = Arc::new(MockCard::default());
+        note_carded_in(&carded, &loser);
+        drop(loser);
+
+        let winner = Arc::new(MockCard::default());
+        note_carded_in(&carded, &winner);
+        // `loser` should already be pruned on the next `note_carded_in`.
+        assert_eq!(carded.lock().unwrap().len(), 1);
+
+        winner.dirty.lock().unwrap().extend([(64, 128), (0, 64), (256, 512)]);
+        let dirty = card_dirty_from(&carded, take_mock_dirty);
+        assert_eq!(dirty.len(), 1);
+        assert!(Arc::ptr_eq(&dirty[0].0, &winner));
+        assert_eq!(dirty[0].1, vec![(0, 128), (256, 512)]);
+
+        drop(dirty);
+        drop(winner);
+        assert!(card_dirty_from(&carded, take_mock_dirty).is_empty());
+        assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn carded_registration_is_visible_as_soon_as_shadow_is_published() {
+        let carded: Arc<Mutex<Vec<Weak<MockCard>>>> = Arc::new(Mutex::new(Vec::new()));
+        let table: Arc<RwLock<BTreeMap<(u64, usize), Entry<Arc<MockCard>>>>> = Arc::new(RwLock::new(
+            (0..64u64)
+                .map(|i| {
+                    (
+                        (0x1000 * (i + 1), 1),
+                        Entry { end: 0x1000 * (i + 1) + 0x1000, shadow: None, taken: false, upload: false, object: None },
+                    )
+                })
+                .collect(),
+        ));
+
+        let carded_writer = Arc::clone(&carded);
+        let table_writer = Arc::clone(&table);
+        let writer = thread::spawn(move || {
+            for i in 0..64u64 {
+                let key = (0x1000 * (i + 1), 1);
+                let copy = Arc::new(MockCard::default());
+                note_carded_in(&carded_writer, &copy);
+                let mut map = table_writer.write().unwrap();
+                map.get_mut(&key).unwrap().shadow = Some(Arc::clone(&copy));
+                drop(map);
+                // Simulate extra post-unlock work (`owned_upload_held` / `retire`) that previously ran
+                // before `CARDED.push`, widening the race window.
+                thread::yield_now();
+            }
+        });
+
+        for i in 0..64u64 {
+            let key = (0x1000 * (i + 1), 1);
+            let seen = loop {
+                let map = table.read().unwrap();
+                if let Some(shadow) = map.get(&key).and_then(|e| e.shadow.clone()) {
+                    break shadow;
+                }
+                drop(map);
+                thread::yield_now();
+            };
+            seen.dirty.lock().unwrap().push((i as usize * 16, i as usize * 16 + 16));
+            let flushed = card_dirty_from(&carded, take_mock_dirty);
+            assert!(
+                flushed.iter().any(|(s, r)| Arc::ptr_eq(s, &seen) && r == &vec![(i as usize * 16, i as usize * 16 + 16)]),
+                "published carded copy #{i} was missing from card_dirty sweep"
+            );
+        }
+
+        writer.join().expect("writer completed");
+    }
+
+    #[test]
+    fn a_failed_make_is_retried_next_frame_and_a_made_value_is_kept() {
+        use std::sync::atomic::AtomicU64;
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        let mut makes = 0;
+        let mut ask = |frame: u64, value: Option<u32>| {
+            super::kept_once(&cell, &failed, frame, || {
+                makes += 1;
+                value
+            })
+            .copied()
+        };
+        assert_eq!(ask(5, None), None);
+        assert_eq!(ask(5, Some(7)), None);
+        assert_eq!(ask(6, None), None);
+        assert_eq!(ask(6, Some(7)), None);
+        assert_eq!(ask(8, Some(7)), Some(7));
+        assert_eq!(ask(8, Some(9)), Some(7));
+        assert_eq!(ask(9, None), Some(7));
+        assert_eq!(makes, 3);
+        let cell = std::sync::OnceLock::new();
+        let failed = AtomicU64::new(0);
+        assert_eq!(super::kept_once(&cell, &failed, 0, || None::<u32>), None);
+        assert_eq!(super::kept_once(&cell, &failed, 0, || Some(1)), None);
+        assert_eq!(super::kept_once(&cell, &failed, 1, || Some(1)), Some(&1));
+    }
+
+    #[test]
+    fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
+        let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        assert!((last + 1) * 4 <= super::HEAP_TABLE_BYTES);
+        const { assert!(super::HEAP_TABLE_BYTES > super::NULL_PAGE) };
     }
 }

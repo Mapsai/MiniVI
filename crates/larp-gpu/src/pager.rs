@@ -304,19 +304,34 @@ pub fn compute_auto_stream_budget_bytes(
     const BASE_FIXED: u128 = 2200 * MIB;
     const RT_OVERHEAD: u128 = 450 * MIB;
     const SAFETY_MARGIN: u128 = 512 * MIB;
-    const MIN_POOL: u128 = 1024 * MIB;
+    /// Tier-aware minimum auto stream-pool floor:
+    /// - 6–8 GB cards (`< 9000 MiB` available): `1800 MiB` avoids `+0x2279daa`
+    ///   load starvation without overriding the continuous formula on 8 GB
+    ///   4K RT-On (~`2087 MiB` live DXGI), where a `2400 MiB` floor pushes peak
+    ///   VRAM past the ~`6747 MiB` DXGI budget into shared-RAM spillover.
+    ///   8 GB 1080p/1440p/4K RT-Off still resolve naturally to `2411–3016 MiB`.
+    /// - 10 GB+ cards (`>= 9000 MiB` available): `2400 MiB` (`larpcity/larp#5690`)
+    ///   protects high-resolution runs from stream-pool refusal.
+    const SMALL_CARD_THRESHOLD: u128 = 9000 * MIB;
+    const MIN_POOL_SMALL: u128 = 1800 * MIB;
+    const MIN_POOL_LARGE: u128 = 2400 * MIB;
     const DEFAULT_PIXELS: u128 = 1920 * 1080;
 
+    let min_pool = if u128::from(available_vram_bytes) < SMALL_CARD_THRESHOLD {
+        MIN_POOL_SMALL
+    } else {
+        MIN_POOL_LARGE
+    };
     let eff_pixels = if pixels == 0 {
         DEFAULT_PIXELS
     } else {
         u128::from(pixels)
     };
     let rt_overhead = if hw_rt_enabled { RT_OVERHEAD } else { 0 };
-    let res_overhead = (eff_pixels.saturating_mul(200 * MIB)) / 1_000_000;
+    let res_overhead = (eff_pixels.saturating_mul(135 * MIB)) / 1_000_000;
     let fixed_total = BASE_FIXED + rt_overhead + res_overhead + SAFETY_MARGIN;
     let headroom = u128::from(available_vram_bytes).saturating_sub(fixed_total);
-    let pool = ((headroom * 70) / 100).max(MIN_POOL);
+    let pool = ((headroom * 72) / 100).max(min_pool);
     (pool.min(u128::from(u64::MAX)) as u64) & !0xFFFF
 }
 
@@ -336,7 +351,7 @@ fn env_hw_rt_enabled() -> bool {
         != Some("0")
 }
 
-fn resolved_output_pixels() -> u64 {
+pub(crate) fn resolved_output_pixels() -> u64 {
     ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"]
         .into_iter()
         .find_map(|key| {
@@ -797,12 +812,21 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
     (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP).min(ceiling).max(budget)) & !0xFFFF)
 }
 
+/// Emergency floor lent during a streaming pause when the card reports
+/// `room == 0` under its VRAM target: WDDM temporarily places the small
+/// spillover in shared system memory so the title does not take the pool
+/// for deadlocked and abort (`0x80000003`), and [`repaid`] steps the
+/// budget right back down once the pause ends.
+const EMERGENCY_PAUSE_LOAN: u64 = 256 << 20;
+
 /// The most the budget is lent up to in one streaming pause: the title's
-/// `own` budget, but no further past `budget` than the card's `room` under
-/// its target (`crate::cardmem::room`; `u64::MAX` where the system reports
-/// no figures), and never under `budget`.
+/// `own` budget, but no further past `budget` than the larger of the card's
+/// `room` under its target (`crate::cardmem::room`; `u64::MAX` where the
+/// system reports no figures) and [`EMERGENCY_PAUSE_LOAN`], and never under
+/// `budget`.
 fn loan_ceiling(budget: u64, own: u64, room: u64) -> u64 {
-    own.min(budget.saturating_add(room)).max(budget) & !0xFFFF
+    let effective_room = room.max(EMERGENCY_PAUSE_LOAN);
+    own.min(budget.saturating_add(effective_room)).max(budget) & !0xFFFF
 }
 
 /// The budget once the streaming pause is over, with `used` in use: down
@@ -1022,12 +1046,14 @@ impl State {
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
+            let os_err = std::io::Error::last_os_error();
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
+                error = os_err.to_string(),
                 "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
             );
+            crate::doctor::note_commit_failure(os_err.raw_os_error());
             return false;
         }
         add(COMMITS, 1);
@@ -1480,11 +1506,33 @@ const COUNTS: usize = 27;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
+/// Hand-outs refused since the start, for budget or arena room: never reset,
+/// so `crate::cardmem`'s streaming pressure takes per-frame differences.
+static REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
+    if i == REFUSED_BUDGET || i == REFUSED_ROOM {
+        REFUSED_TOTAL.fetch_add(n, Relaxed);
+    }
+}
+
+/// The streamed pool as `crate::cardmem`'s streaming pressure reads it:
+/// hand-outs refused since the start, and the title's pool use and budget in
+/// bytes. `None` before the arena is open (the title's counters are not known
+/// yet).
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Acquire) == 0 {
+        return None;
+    }
+    let t = TITLE.get()?;
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the per-frame pressure sample.
+    let (used, budget) =
+        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
+    Some((REFUSED_TOTAL.load(Relaxed), used, budget))
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
@@ -1563,33 +1611,42 @@ mod tests {
         let px_1440 = 2560 * 1440;
         let px_4k = 3840 * 2160;
 
-        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> 1381 MiB
+        // 6 GB @ 1080p RT-Off (process = 5100 MiB) -> floored at 1800 MiB (avoids +0x2279daa without 6 GB spill)
         let b_6g = compute_auto_stream_budget_bytes(5100 * MIB, false, px_1080);
         assert_eq!(b_6g & 0xFFFF, 0);
-        assert_eq!(b_6g >> 20, 1381);
+        assert_eq!(b_6g >> 20, 1800);
 
         // 8 GB @ 1080p / 1440p / 4K RT-Off (process = 6678 MiB)
         let b_8g_1080 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1080);
         let b_8g_1440 = compute_auto_stream_budget_bytes(6678 * MIB, false, px_1440);
         let b_8g_4k = compute_auto_stream_budget_bytes(6678 * MIB, false, px_4k);
-        assert_eq!(b_8g_1080 >> 20, 2485);
-        assert_eq!(b_8g_1440 >> 20, 2260);
-        // (6678 - 4370.88) * 0.70 = 1614.984 MiB -> 1614 MiB + 15*64 KiB
-        assert!((1614..=1615).contains(&(b_8g_4k >> 20)));
+        assert_eq!(b_8g_1080 >> 20, 2653);
+        assert_eq!(b_8g_1440 >> 20, 2497);
+        assert_eq!(b_8g_4k >> 20, 2049);
         assert!(b_8g_1080 > b_8g_1440 && b_8g_1440 > b_8g_4k);
 
-        // 12 GB @ 4K RT-On (process = 10591 MiB) -> 4039 MiB
-        let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
-        assert_eq!(b_12g_4k_rt >> 20, 4039);
+        // 8 GB live DXGI (7181 MiB) @ 1080p RT-On, 4K RT-Off, and 4K RT-On:
+        // 4K RT-On resolves to the continuous formula (2087 MiB) instead of spilling past DXGI at 2400 MiB,
+        // while 1080p RT-On (2692 MiB) and 4K RT-Off (2411 MiB) stay full-budget.
+        let b_8g_1080_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080);
+        let b_8g_4k_rtoff = compute_auto_stream_budget_bytes(7181 * MIB, false, px_4k);
+        let b_8g_4k_rt = compute_auto_stream_budget_bytes(7181 * MIB, true, px_4k);
+        assert_eq!(b_8g_1080_rt >> 20, 2692);
+        assert_eq!(b_8g_4k_rtoff >> 20, 2411);
+        assert_eq!(b_8g_4k_rt >> 20, 2087);
 
-        // 16 GB+ @ 4K RT-On (process = 14800 MiB) -> 6985 MiB >= 6236 MiB (uncapped)
+        // 12 GB @ 4K RT-On (process = 10591 MiB, 450 MiB RT overhead) -> 4542 MiB
+        let b_12g_4k_rt = compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k);
+        assert_eq!(b_12g_4k_rt >> 20, 4542);
+
+        // 16 GB+ @ 4K RT-On (process = 14800 MiB, 450 MiB RT overhead) -> 7573 MiB >= 6236 MiB (uncapped)
         let b_16g_4k_rt = compute_auto_stream_budget_bytes(14800 * MIB, true, px_4k);
-        assert_eq!(b_16g_4k_rt >> 20, 6985);
+        assert_eq!(b_16g_4k_rt >> 20, 7573);
         assert!(b_16g_4k_rt >= 6236 * MIB);
 
-        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1024 MiB; no u64::MAX overflow.
+        // Unknown pixels (`0`) defaults to 1080p; extreme pressure floors at 1800 MiB; no u64::MAX overflow.
         assert_eq!(compute_auto_stream_budget_bytes(6678 * MIB, false, 0), b_8g_1080);
-        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 1024 * MIB);
+        assert_eq!(compute_auto_stream_budget_bytes(2000 * MIB, true, px_4k), 1800 * MIB);
         let max_b = compute_auto_stream_budget_bytes(u64::MAX, true, px_4k);
         assert!(max_b > 0 && (max_b & 0xFFFF) == 0);
     }
@@ -1615,14 +1672,14 @@ mod tests {
             resolve_effective_budget(0, true, false, 6678 * MIB, 8 * GIB, false, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 6985 MiB >= 6236 MiB -> leaves title's own uncapped.
+        // 16 GB+ live DXGI (14800 MiB) @ 4K RT-On gives 7573 MiB >= 6236 MiB -> leaves title's own uncapped.
         assert_eq!(
             resolve_effective_budget(6373 * MIB, false, true, 14800 * MIB, 16 * GIB, true, px_4k, title_own),
             Some((title_own, BudgetSource::Title))
         );
-        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines 3936 MiB startup estimate up to 4039 MiB.
+        // 12 GB live DXGI (10591 MiB) @ 4K RT-On refines startup estimate directly from live DXGI.
         let (eff_12g, src_12g) = resolve_effective_budget(
-            3936 * MIB,
+            4437 * MIB,
             false,
             true,
             10591 * MIB,
@@ -1633,11 +1690,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(src_12g, BudgetSource::Auto);
-        assert_eq!(eff_12g >> 20, 4039);
+        assert_eq!(
+            eff_12g,
+            compute_auto_stream_budget_bytes(10591 * MIB, true, px_4k)
+        );
 
-        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines 2685 MiB startup estimate to 2485 MiB.
+        // Live DXGI (7181 MiB) on an 8 GB card is used directly without an artificial 85% clamp.
+        let (eff_8g_startup, _) = resolve_effective_budget(
+            2386 * MIB,
+            false,
+            true,
+            7181 * MIB,
+            8 * GIB,
+            true,
+            px_1080,
+            title_own,
+        )
+        .unwrap();
+        assert_eq!(
+            eff_8g_startup,
+            compute_auto_stream_budget_bytes(7181 * MIB, true, px_1080)
+        );
+
+        // 8 GB live DXGI (6678 MiB) @ 1080p RT-Off refines startup estimate to 2653 MiB.
         let (eff_8g, src_8g) = resolve_effective_budget(
-            2685 * MIB,
+            2800 * MIB,
             false,
             true,
             6678 * MIB,
@@ -1648,7 +1725,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(src_8g, BudgetSource::Auto);
-        assert_eq!(eff_8g >> 20, 2485);
+        assert_eq!(eff_8g >> 20, 2653);
 
         // Zero DXGI process_budget falls back to startup estimate (if auto_marked) or physical*85%.
         assert_eq!(
@@ -1779,9 +1856,13 @@ mod tests {
         // No figures from the system: the title's budget.
         assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, u64::MAX), 3977 * MIB);
         assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 700 * MIB), 2700 * MIB);
-        // No room, or a budget still stepping back from a loan: never under it.
-        assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 0), 2000 * MIB);
-        assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, 0), 3000 * MIB);
+        // No room on the card: still allow the bounded emergency pause loan
+        // (up to `own`) so a streaming pause never deadlocks; a budget already
+        // at or above `own` stays at `budget`.
+        assert_eq!(loan_ceiling(2000 * MIB, 3977 * MIB, 0), 2256 * MIB);
+        assert_eq!(loan_ceiling(3000 * MIB, 3977 * MIB, 0), 3256 * MIB);
+        assert_eq!(loan_ceiling(3900 * MIB, 3977 * MIB, 0), 3977 * MIB);
+        assert_eq!(loan_ceiling(3977 * MIB, 3977 * MIB, 0), 3977 * MIB);
     }
 
     #[test]

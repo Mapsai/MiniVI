@@ -114,10 +114,18 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
-    /// What the layer aims to stay under: the budget less a sixteenth of
-    /// it, at least [`MARGIN_LEAST`].
+    /// What the layer aims to stay under:
+    /// - `< 6200 MiB` budget (6 GB cards): budget less `1/32` (at least `160 MiB`,
+    ///   `larpcity/larp#5690`) so tight 6 GB GPUs keep usable target room.
+    /// - `>= 6200 MiB` budget (8 GB+ cards, whose Windows DXGI budget is ~6600-7000 MiB):
+    ///   budget less `1/16` (at least `256 MiB`) so 8-12 GB GPUs preserve anti-spill
+    ///   headroom before touching shared RAM.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        if self.budget < SMALL_BUDGET_THRESHOLD {
+            self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST_SMALL))
+        } else {
+            self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
+        }
     }
 
     /// The free space the streamed textures' heaps are held at while the
@@ -129,7 +137,13 @@ impl Figures {
     }
 }
 
-/// The least margin between the budget and the target.
+/// Budgets below 6200 MiB (~6.05 GiB, aligned with `pager.rs`) use the tighter
+/// 6 GB target margin (`larpcity/larp#5690`) while real 8 GB Windows DXGI
+/// budgets (~6600-7000 MiB) keep the `1/16` anti-spill headroom.
+const SMALL_BUDGET_THRESHOLD: u64 = 6200 << 20;
+/// The least margin between the budget and the target on `< 6200 MiB` cards.
+const MARGIN_LEAST_SMALL: u64 = 160 << 20;
+/// The least margin between the budget and the target on `>= 6200 MiB` cards.
 const MARGIN_LEAST: u64 = 256 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
@@ -237,13 +251,23 @@ const SPARE_HYSTERESIS_BYTES: u64 = 256 << 20;
 
 /// Computes the unbuffered target spare count for `figures` and heap `block`
 /// size by scaling linearly with half of available target headroom.
+/// On `< 9 GiB` budgets with hardware ray tracing active, caps spares at
+/// [`SPARES_TIGHT`] so idle empty texture heaps do not consume RT VRAM headroom.
 pub(crate) fn spare_blocks_for_block(figures: Option<Figures>, block: u64) -> usize {
+    spare_blocks_for_block_with_rt(figures, block, crate::bvh::hooked())
+}
+
+pub(crate) fn spare_blocks_for_block_with_rt(figures: Option<Figures>, block: u64, hw_rt: bool) -> usize {
     let block = block.max(1);
     match figures {
         Some(f) if f.used <= f.target() => {
+            if hw_rt && f.budget > 0 && f.budget < PLACE_TIGHT_UNDER {
+                return SPARES_TIGHT;
+            }
             let headroom = f.target().saturating_sub(f.used);
             ((headroom / 2 / block) as usize).clamp(SPARES_TIGHT, SPARES_ROOM)
         }
+        Some(f) if f.used > f.target() && f.budget > 0 && f.budget < PLACE_TIGHT_UNDER => 1,
         _ => SPARES_TIGHT,
     }
 }
@@ -271,7 +295,7 @@ pub(crate) fn spare_blocks_with_hysteresis_for_block(
         return SPARES_TIGHT;
     };
     if f.used > f.target() {
-        return SPARES_TIGHT;
+        return if f.budget > 0 && f.budget < PLACE_TIGHT_UNDER { 1 } else { SPARES_TIGHT };
     }
     let headroom = f.target().saturating_sub(f.used);
     let padded = (((headroom + SPARE_HYSTERESIS_BYTES) / 2 / block) as usize)
@@ -312,6 +336,11 @@ static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 static DYNAMIC_VRAM_ON: OnceLock<bool> = OnceLock::new();
 
 const MAX_DYNAMIC_STAGE: u32 = 4;
+/// Maximum governor stage reachable from soft over-target pressure while still
+/// under the real DXGI budget (`Stage 1`: `2048px` cap, `0` mip drop). Stages
+/// `2..=4` (`1024px` / mip drops) are reserved strictly for genuine over-budget
+/// VRAM spills (`f.used > f.budget`).
+const SOFT_MAX_DYNAMIC_STAGE: u32 = 1;
 const HARD_OVER_BUDGET_HOLD: Duration = Duration::from_secs(2);
 const HARD_OVER_BUDGET_COOLDOWN: Duration = Duration::from_secs(4);
 const SOFT_OVER_TARGET_HOLD: Duration = Duration::from_secs(5);
@@ -402,9 +431,12 @@ impl DynamicGovernor {
         if f.used > target {
             self.over_budget_since = None;
             self.under_recovery_since = None;
+            if self.stage >= SOFT_MAX_DYNAMIC_STAGE {
+                self.over_target_since = None;
+                return None;
+            }
             let since = *self.over_target_since.get_or_insert(now);
-            if self.stage < MAX_DYNAMIC_STAGE
-                && now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
+            if now.saturating_duration_since(since) >= SOFT_OVER_TARGET_HOLD
                 && self.cooldown_elapsed(now, SOFT_OVER_TARGET_COOLDOWN)
             {
                 let old = self.stage;
@@ -473,6 +505,150 @@ pub fn texture_drop() -> u32 {
     )
 }
 
+/// The levels below the title's choice for a texture the title put in
+/// `band` (0 the coarsest, 3 the finest and nearest): the player's texture
+/// detail (and dynamic VRAM governor), or the per-frame streaming pressure's
+/// distance-based thinning where that asks for more ([`Pressure`]).
+pub fn band_drop(band: u32) -> u32 {
+    BAND_CALLS.fetch_add(1, Relaxed);
+    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+}
+
+/// Bands chosen since the start, for the pressure's periodic line.
+static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// The levels the streaming pressure `level` takes off a texture in `band`:
+/// the farthest bands first, the nearest last, so what is in front of the
+/// camera keeps its detail longest.
+pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
+    let far = band <= 1;
+    match level {
+        0 => 0,
+        1 => u32::from(far),
+        2 => u32::from(band <= 2),
+        3 => 1 + u32::from(far),
+        _ => MOST_TEXTURE_DROP,
+    }
+}
+
+/// Per-frame streaming pressure controller (`larpcity/larp#5690`): thins far
+/// textures first while the stream pool refuses allocations or the card is
+/// past its target, so near geometry/roads/faces keep detail on 6 GB cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Pressure {
+    pub(crate) level: u32,
+    hot: u32,
+    calm: u32,
+    bounces: u32,
+    since_lower: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sample {
+    pub(crate) refused: u64,
+    pub(crate) pool_milli: u64,
+    pub(crate) card_over: bool,
+}
+
+pub(crate) const MOST_PRESSURE: u32 = 4;
+const CARD_OVER_MOST: u32 = 2;
+const RAISE_FRAMES: u32 = 8;
+const LOWER_FRAMES: u32 = 450;
+const BOUNCE_FRAMES: u32 = 300;
+const MOST_BOUNCES: u32 = 3;
+
+impl Default for Pressure {
+    fn default() -> Self {
+        Self::NEW
+    }
+}
+
+impl Pressure {
+    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+        self.since_lower = self.since_lower.saturating_add(1);
+        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+        let pressed = s.refused > 0 || card_pressed;
+        if pressed {
+            self.calm = 0;
+            self.hot = self.hot.saturating_add(1);
+            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
+                self.hot = 0;
+                if self.since_lower <= BOUNCE_FRAMES {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                self.level += 1;
+                return Some(self.level);
+            }
+            return None;
+        }
+        self.hot = 0;
+        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+            self.calm = 0;
+            return None;
+        }
+        self.calm = self.calm.saturating_add(1);
+        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
+            self.calm = 0;
+            self.level -= 1;
+            self.since_lower = 0;
+            if self.level == 0 {
+                self.bounces = self.bounces.saturating_sub(1);
+            }
+            return Some(self.level);
+        }
+        None
+    }
+}
+
+static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+
+/// Steps the streaming pressure once per title frame (`crate::frame`).
+pub(crate) fn pressure_tick(frame: u64) {
+    let last = PRESSURE_FRAME.load(Relaxed);
+    if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let (p, seen) = &mut *g;
+    let refused = refused_total.saturating_sub(*seen);
+    *seen = refused_total;
+    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+    if frame.is_multiple_of(600) {
+        tracing::debug!(
+            level = p.level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            bands = BAND_CALLS.load(Relaxed),
+            "streaming pressure"
+        );
+    }
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        tracing::info!(
+            level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
+             chooses); the nearest keep their detail longest"
+        );
+    }
+}
+
+/// Current streaming pressure level (`0..=4`).
+pub fn pressure_level() -> u32 {
+    PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
 /// Dynamic texture-detail drop currently requested by the VRAM pressure governor (`0..=2`).
 pub fn auto_texture_drop() -> u32 {
     AUTO_TEXTURE_DROP
@@ -518,14 +694,57 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// placement from `80%` to `72%` of budget so real streamed textures keep room.
 const PLACE_TIGHT_UNDER: u64 = 9 << 30;
 
-/// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
-/// when `0 < budget < 9 GiB`, else `80%`).
-pub(crate) fn may_place_cap(budget: u64) -> u64 {
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` and
+/// whether hardware ray tracing is active:
+/// - `< 9 GiB` + RT ON: `64%` (balances RT BLAS/TLAS headroom without starving GPU placement)
+/// - `9..12 GiB` + RT ON: `68%`
+/// - `< 9 GiB` + RT OFF: `72%`
+/// - `>= 9 GiB` + RT OFF (or `>= 12 GiB` + RT ON): `80%`
+pub(crate) fn may_place_cap_with_rt(budget: u64, hw_rt: bool) -> u64 {
     if budget > 0 && budget < PLACE_TIGHT_UNDER {
-        ((u128::from(budget) * 72) / 100) as u64
+        let pct = if hw_rt { 64 } else { 72 };
+        ((u128::from(budget) * pct) / 100) as u64
+    } else if hw_rt && budget > 0 && budget < SHARE_UNDER {
+        ((u128::from(budget) * 68) / 100) as u64
     } else {
         (budget / 10) * 8
     }
+}
+
+/// Output pixel count above which `< 9 GiB` GPUs reserve extra VRAM headroom
+/// for high-resolution render targets (`1440p`/`4K`) when placing optional
+/// `Pool::Copies` buffers on the card.
+const HIGH_RES_PIXELS: u64 = 2_500_000;
+const BASE_1080P_PIXELS: u64 = 1920 * 1080;
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget`,
+/// whether hardware ray tracing is active, and output `pixels`:
+/// - `< 9 GiB` at `<= 1080p`: `64%` (RT ON) / `72%` (RT OFF)
+/// - `< 9 GiB` at `> 2.5 MP` (`1440p`/`4K`): reserves `180 MiB` per extra MP
+///   above 1080p (up to `1,200 MiB`) so startup `Pool::Copies` do not crowd out
+///   4K render targets (`Pool::Textures` + `Pool::AliasPool`) into WDDM spills
+/// - `9..12 GiB` + RT ON: `68%`
+/// - `>= 9 GiB` + RT OFF (or `>= 12 GiB` + RT ON): `80%` (untouched)
+pub(crate) fn may_place_cap_with_rt_res(budget: u64, hw_rt: bool, pixels: u64) -> u64 {
+    let base = may_place_cap_with_rt(budget, hw_rt);
+    if budget > 0 && budget < PLACE_TIGHT_UNDER && pixels > HIGH_RES_PIXELS {
+        let extra_px = pixels.saturating_sub(BASE_1080P_PIXELS);
+        let rt_reserve = ((u128::from(extra_px) * (180u128 << 20)) / 1_000_000)
+            .min(1200u128 << 20) as u64;
+        // Keep a floor so essential small early copies can still fit while
+        // preventing startup bulk copies from spilling 4K render targets.
+        let floor = (budget / 3).min(base);
+        base.saturating_sub(rt_reserve).max(floor)
+    } else {
+        base
+    }
+}
+
+/// Maximum card-memory ceiling for [`may_place`] given live `budget` (`72%`
+/// when `0 < budget < 9 GiB`, else `80%`, tightened further when HW RT or high
+/// resolution is active on `< 9 GiB` GPUs).
+pub(crate) fn may_place_cap(budget: u64) -> u64 {
+    may_place_cap_with_rt_res(budget, crate::bvh::hooked(), crate::pager::resolved_output_pixels())
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -536,15 +755,18 @@ pub(crate) fn may_place_cap(budget: u64) -> u64 {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f
-        .used
-        .saturating_add(PLACED_SINCE.load(Relaxed))
-        .saturating_add(bytes)
-        <= may_place_cap(f.budget);
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, may_place_cap(f.budget), bytes)
+}
+
+/// Atomically reserves `bytes` against `placed` so concurrent placement requests
+/// cannot race past `limit` once `used` is accounted for.
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed
+        .fetch_update(Relaxed, Relaxed, |current| {
+            let next = current.checked_add(bytes)?;
+            (next <= limit.checked_sub(used)?).then_some(next)
+        })
+        .is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -668,10 +890,11 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::{
         AUTO_TEXTURE_DROP, DynamicGovernor, Figures, MAX_DYNAMIC_STAGE, MOST_TEXTURE_DROP,
-        SHARE_UNDER, SPARES_ROOM, SPARES_TIGHT, USER_TEXTURE_DROP, ask_texture_drop,
-        auto_texture_drop, combine_texture_drop, may_place_cap, should_share_for_budget,
-        spare_blocks, spare_blocks_for_block, spare_blocks_with_hysteresis,
-        spare_blocks_with_hysteresis_for_block, stage_policy, texture_drop,
+        SHARE_UNDER, SOFT_MAX_DYNAMIC_STAGE, SPARES_ROOM, SPARES_TIGHT, USER_TEXTURE_DROP,
+        ask_texture_drop, auto_texture_drop, combine_texture_drop, may_place_cap,
+        may_place_cap_with_rt, should_share_for_budget, spare_blocks, spare_blocks_for_block,
+        spare_blocks_with_hysteresis, spare_blocks_with_hysteresis_for_block, stage_policy,
+        texture_drop,
     };
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
@@ -742,10 +965,12 @@ mod tests {
         );
         assert_eq!(cur, 12);
 
-        // `may_place_cap`: 72% under 9 GiB, 80% at and above 9 GiB.
+        // `may_place_cap`: 72% under 9 GiB (64% with RT on), 80% at and above 9 GiB (68% with RT on < 12 GiB).
         assert_eq!(may_place_cap(0), 0);
         assert_eq!(may_place_cap(6 * GB), ((6 * GB as u128 * 72) / 100) as u64);
         assert_eq!(may_place_cap(8 * GB), ((8 * GB as u128 * 72) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(8 * GB, true), ((8 * GB as u128 * 64) / 100) as u64);
+        assert_eq!(may_place_cap_with_rt(10 * GB, true), ((10 * GB as u128 * 68) / 100) as u64);
         assert_eq!(may_place_cap((9 * GB) - 1), (((9 * GB - 1) as u128 * 72) / 100) as u64);
         assert_eq!(may_place_cap(9 * GB), (9 * GB / 10) * 8);
         assert_eq!(may_place_cap(12 * GB), (12 * GB / 10) * 8);
@@ -790,6 +1015,41 @@ mod tests {
         USER_TEXTURE_DROP.store(0, Relaxed);
         AUTO_TEXTURE_DROP.store(0, Relaxed);
         assert_eq!(texture_drop(), 0);
+    }
+
+    #[test]
+    fn streaming_pressure_thins_far_bands_first_and_respects_small_card_target_margin() {
+        use super::{
+            CARD_OVER_MOST, LOWER_FRAMES, MOST_BOUNCES, MOST_PRESSURE, Pressure, RAISE_FRAMES,
+            Sample, adaptive_drop,
+        };
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        assert_eq!(f(5226 * MB).target() >> 20, 5226 - 5226 / 32 - 1);
+        assert_eq!(f(4096 * MB).target(), (4096 - 160) * MB);
+        assert_eq!(f(6678 * MB).target(), 6678 * MB - (6678 * MB) / 16);
+        assert_eq!(f(8 * GB).target(), (8 * GB) - (512 * MB));
+        assert_eq!(f(16 * GB).target(), (16 * GB) - (1024 * MB));
+
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(2, b)).collect::<Vec<_>>(), [1, 1, 1, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+
+        let pressed = Sample { refused: 1000, pool_milli: 1000, card_over: false };
+        let calm = Sample { refused: 0, pool_milli: 700, card_over: false };
+        let over = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let run = |p: &mut Pressure, s: Sample, frames: u32| -> Vec<u32> {
+            (0..frames).filter_map(|_| p.step(s)).collect()
+        };
+
+        let mut p = Pressure::default();
+        assert!(run(&mut p, calm, 1000).is_empty());
+        assert_eq!(run(&mut p, over, 1000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        assert_eq!(run(&mut p, pressed, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, calm, LOWER_FRAMES), [3]);
+        assert_eq!(run(&mut p, pressed, RAISE_FRAMES), [4]);
+        assert_eq!(p.bounces, 1);
+        assert!(p.bounces <= MOST_BOUNCES);
     }
 
     #[test]
@@ -857,16 +1117,24 @@ mod tests {
             Some((0, 1, "sustained over VRAM target"))
         );
 
-        // Soft over-target cooldown is 6s before stepping 1 -> 2 -> 3 -> 4.
-        let mut cur_t = t1 + Duration::from_secs(5);
+        // Soft over-target pressure (still below real DXGI budget) MUST cap at Stage 1 (2048px)
+        // and never degrade into Stage 2/3/4 (1024px / mip drops) until `used > budget`.
+        let t_hold = t1 + Duration::from_secs(5);
+        assert_eq!(gov.step(over_target, t_hold + Duration::from_secs(6)), None);
+        assert_eq!(gov.step(over_target, t_hold + Duration::from_secs(30)), None);
+        assert_eq!(gov.stage, SOFT_MAX_DYNAMIC_STAGE);
+
+        // Once genuinely over DXGI budget (`used > budget`), hard escalation still steps 1 -> 2 -> 3 -> 4.
+        let over_budget = figures(budget, budget + 64 * MB);
+        let mut cur_t = t_hold + Duration::from_secs(31);
         for expected in [(1, 2), (2, 3), (3, 4)] {
-            assert_eq!(gov.step(over_target, cur_t + Duration::from_secs(1)), None);
-            assert_eq!(gov.step(over_target, cur_t + Duration::from_millis(5999)), None);
+            assert_eq!(gov.step(over_budget, cur_t), None);
+            cur_t += Duration::from_secs(4);
             assert_eq!(
-                gov.step(over_target, cur_t + Duration::from_secs(6)),
-                Some((expected.0, expected.1, "sustained over VRAM target"))
+                gov.step(over_budget, cur_t),
+                Some((expected.0, expected.1, "over DXGI budget"))
             );
-            cur_t += Duration::from_secs(6);
+            cur_t += Duration::from_secs(1);
         }
         assert_eq!(gov.stage, MAX_DYNAMIC_STAGE);
     }
@@ -920,5 +1188,28 @@ mod tests {
         // Zero or missing figures clear sustained timers and do nothing.
         assert_eq!(gov.step(None, rec_t + Duration::from_secs(1)), None);
         assert_eq!(gov.step(figures(0, 0), rec_t + Duration::from_secs(2)), None);
+    }
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        use super::{AtomicU64, Relaxed, reserve_placement};
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        reserve_placement(&placed, 16, 24, 8)
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
     }
 }

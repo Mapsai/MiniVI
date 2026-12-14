@@ -126,7 +126,10 @@ pub fn run(
     // The title's Bink exports go through the movie skipper when
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
-    let show = |name: &str, report: BindReport| {
+    // Owned: the closure outlives this function's borrows (the title's later `LoadLibrary`).
+    let (show_host, show_dir) = (resolver.host.clone(), title_dir.to_path_buf());
+    let show = move |name: &str, report: BindReport| {
+        let (wanted, title_dir) = (|dll: &str| title_dll(&show_host, dll), show_dir.as_path());
         larp_core::logging::out_line(&format!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
             report.hle,
@@ -136,6 +139,17 @@ pub fn run(
         ));
         for m in &report.missing {
             larp_core::logging::out_line(&format!("  missing      {}!{}", m.dll, m.symbol));
+        }
+        let dlls = report.missing.iter().map(|m| m.dll.as_str());
+        // A Windows DLL outside the host policy is no file of the title's.
+        let system = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32"));
+        let elsewhere = |dll: &str| title_dir.join(dll).is_file() || system.as_ref().is_some_and(|s| s.join(dll).is_file());
+        for (dll, imports) in absent_title_dlls(dlls, &wanted, &elsewhere) {
+            larp_core::logging::out_line(&format!(
+                "title files    incomplete: {dll} is not in {} ({imports} of {name}'s imports are left unbound, \
+                 and the title stops at the first it calls); restore the file from the title's own package",
+                title_dir.display()
+            ));
         }
     };
     for (name, dll) in &dlls {
@@ -232,11 +246,13 @@ pub fn run(
     if std::env::var("LARP_HW_RT").as_deref() != Ok("0") {
         bvh_builder(&image, &hash)?;
     } else {
-        larp_core::logging::out_line(
-            "ray tracing    disabled (LARP_HW_RT=0; ambient fallback active, LARP_AMBIENT=0 disables)",
-        );
+        larp_core::logging::out_line(&format!(
+            "ray tracing    disabled (LARP_HW_RT=0; {})",
+            larp_gpu::ambient_rt_off_note()
+        ));
     }
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
@@ -255,6 +271,9 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The gameplay camera's field of view (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (supported build only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -284,7 +303,7 @@ pub fn run(
         lock: LoaderLock::default(),
     };
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
-        late.load(file, show).map_err(|e| format!("{e:#}"))
+        late.load(file, &show).map_err(|e| format!("{e:#}"))
     }));
     if std::env::var("LARP_NO_MODS").as_deref() != Ok("1") {
         crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
@@ -299,7 +318,7 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     larp_core::logging::out_line(&format!("title exited with {code}"));
-    Ok(())
+    larp_hle::modules::lifecycle::end_process_cleanly(code as i32);
 }
 
 /// The title's calls into the console's ray-tracing structure builder
@@ -348,9 +367,27 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
+fn guard_shipping_fsr4_non_1080p(hash: &str, image: &larp_loader::LoadedImage) {
+    let Some((w, h)) = larp_hle::settings::requested_resolution() else {
+        return;
+    };
+    if (w, h) == (1920, 1080) {
+        return;
+    }
+    let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) else {
+        return;
+    };
+    if crate::hooks::upscaler_mode_shipping_fsr4_guard(image.base(), &mode) {
+        larp_core::logging::out_line(&format!(
+            "upscaler       shipping FSR4 guard active at {w}x{h} (Series S non-1080p falls back to title TAA2)"
+        ));
+    }
+}
+
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
     if !dlss::wanted() {
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     let not_used = |why: &str| {
@@ -370,6 +407,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     ];
     if let Some((missing, _)) = imports.iter().find(|(symbol, _)| image.bound_import(DLL, symbol).is_none()) {
         not_used(&format!("no import {missing}"));
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     // Each upscaler readied by itself: one missing leaves the other.
@@ -393,6 +431,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     }
     if !ready {
         not_used("neither DLSS, FSR nor DittoSR is there");
+        guard_shipping_fsr4_non_1080p(hash, image);
         return Ok(());
     }
     // The imports first: only the FidelityFX path calls them, and it is not
@@ -419,6 +458,27 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
 fn diagnostics() {
     larp_loader::dump_stacks_on_schedule();
     larp_hle::modules::audio::timing_probe();
+}
+
+/// The title's own DLLs among an image's unbound imports whose file `found` does not see (in the
+/// title's folder, or Windows' own), each with the count of imports it leaves unbound, in the order first met. A copy of
+/// the title without one of its DLLs otherwise only shows as a list of `missing` symbols, then
+/// stops with "unimplemented import ... called" (the ray-tracing structure builder's: #513).
+fn absent_title_dlls<'a>(
+    missing: impl Iterator<Item = &'a str>,
+    wanted: &dyn Fn(&str) -> bool,
+    found: &dyn Fn(&str) -> bool,
+) -> Vec<(String, usize)> {
+    let mut absent: Vec<(String, usize)> = Vec::new();
+    for dll in missing {
+        let dll = dll.to_ascii_lowercase();
+        if let Some((_, imports)) = absent.iter_mut().find(|(name, _)| *name == dll) {
+            *imports += 1;
+        } else if wanted(&dll) && !found(&dll) {
+            absent.push((dll, 1));
+        }
+    }
+    absent
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -695,7 +755,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 13] = [
+    let vars: &[(&str, &'static str, fn(&str) -> Option<&'static str>)] = &[
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -744,10 +804,41 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
+        ("fg_backend", "LARP_FG_BACKEND", |v| match v {
+            "ngx" => Some("ngx"),
+            "streamline" => Some("streamline"),
+            _ => None,
+        }),
+        ("fsr_version", "LARP_FSR_VERSION", |v| match v {
+            "3.1" => Some("3.1"),
+            "4.0" => Some("4.0"),
+            _ => None,
+        }),
+        ("fsr_fg_version", "LARP_FSR_FG_VERSION", |v| match v {
+            "3.1" => Some("3.1"),
+            "4.0" => Some("4.0"),
+            _ => None,
+        }),
+        ("reflex_sleep", "LARP_REFLEX_SLEEP", |v| (v == "0").then_some("0")),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "1" => Some("1"),
+            "mini" => Some("mini"),
+            _ => None,
+        }),
+        ("perf_overlay_corner", "LARP_PERF_OVERLAY_CORNER", |v| match v {
+            "top-left" => Some("top-left"),
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
-        ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("display_mode", "LARP_DISPLAY_MODE", |v| match v {
+            "borderless" => Some("borderless"),
+            "borderless-windowed" => Some("borderless-windowed"),
+            _ => None,
+        }),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
@@ -892,5 +983,27 @@ mod stream_budget_env_tests {
         assert_eq!(parse_stream_budget_value("1048576"), Some(crate::MAX_BUDGET_MB));
         assert_eq!((crate::MAX_BUDGET_MB).saturating_mul(1 << 20), crate::MAX_BUDGET_MB << 20);
         assert_eq!(u64::MAX.saturating_mul(1 << 20), u64::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_title_dlls_are_named_once_with_their_unbound_imports() {
+        let host = larp_hle::HostPolicy::default();
+        let wanted = |dll: &str| title_dll(&host, dll);
+        let missing = ["XboxBvhBuilder.dll", "OLEAUT32.dll", "xboxbvhbuilder.dll", "kernel32.dll", "bink2scarlett.dll"];
+        // The builder's file is gone; Bink's is there (an export it lacks, not a file), and
+        // `oleaut32.dll` is Windows' own.
+        let there = |dll: &str| dll == "bink2scarlett.dll" || dll == "oleaut32.dll";
+        assert_eq!(
+            absent_title_dlls(missing.into_iter(), &wanted, &there),
+            [("xboxbvhbuilder.dll".to_owned(), 2)],
+        );
+        // A DLL the host serves is never looked for in the title's folder.
+        assert!(absent_title_dlls(["KERNEL32.dll"].into_iter(), &wanted, &|_| false).is_empty());
+        assert!(absent_title_dlls([].into_iter(), &wanted, &|_| false).is_empty());
     }
 }

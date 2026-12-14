@@ -30,6 +30,7 @@ macro_rules! assert_layout {
 
 pub mod crashguard;
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
 pub mod modules;
@@ -56,6 +57,7 @@ pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::on_every_report;
 pub use larp_gpu::set_build_label;
 pub use larp_gpu::reflex;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::{alias_pool_pages, keep_low_memory};
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

@@ -78,7 +78,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -261,6 +261,16 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // Intel's swap chain generates in this run (`crate::xefg`, chosen at startup):
+    // F10 frame-generation entries apply in a run without it.
+    if crate::xefg::presents() {
+        return match crate::xefg::status() {
+            Some((version, shown)) => {
+                format!("Intel XeSS {version} {shown}x generates (chosen at startup); these entries count in a run without it.")
+            }
+            None => "Intel XeSS frame generation is on (chosen at startup), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+        };
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -477,6 +487,9 @@ pub(crate) struct Dispatched {
     /// The title's depth and motion vector textures.
     pub depth: This,
     pub vectors: This,
+    /// The `FfxApiResourceState` reported by the title for `depth` and `vectors`.
+    pub depth_state: u32,
+    pub vectors_state: u32,
     pub render: [u32; 2],
     pub upscale: [u32; 2],
     pub vectors_scale: [f32; 2],
@@ -584,7 +597,10 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+        Ok(()) => made.inspect(|t| {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
+            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -689,24 +705,58 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline (`crate::slfg`) and Intel XeSS (`crate::xefg`) tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some((depth_copy, _)), Some((vectors_copy, _))) =
+        (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
+    else {
         return;
     };
+    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+    list.uses(
+        d.depth,
+        &depth_copy,
+        if depth_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+    );
+    list.uses(
+        d.vectors,
+        &vectors_copy,
+        if vectors_copy.rest().is_some() { COPY_SOURCE } else { NON_PIXEL_SHADER_RESOURCE },
+    );
     crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    let fallback_for = |title_res: This, ffx_state: u32| -> u32 {
+        let legacy = crate::fsr::legacy_state(ffx_state);
+        let title_layout = if ffx_state == 0 {
+            crate::barriers::LAYOUT_SHADER_RESOURCE
+        } else {
+            crate::barriers::state_layout(legacy)
+        };
+        crate::barriers::made_in(title_layout, crate::resource::depth_and_unordered(title_res))
+    };
+    let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(
+        list,
+        &depth_copy,
+        fallback_for(d.depth, d.depth_state),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    let (v_to, v_back) = crate::barriers::bracket_in_list(
+        list,
+        &vectors_copy,
+        fallback_for(d.vectors, d.vectors_state),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    to_copy.extend(v_to);
+    back_from_copy.extend(v_back);
+    // SAFETY: an open host list; title textures are bracketed into a copy-source
+    // layout when needed; our two copies rest in `INPUT_REST`.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -717,6 +767,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
@@ -767,6 +818,48 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
 }
+
+/// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth
+/// and motion vectors (kept by the layer until the next dispatch), the part of the motion vectors used, their scale, the
+/// jitter, a reset, the flags, and the camera as world-to-view and view-to-clip matrices (row vectors, row-major), if
+/// the title's record is its camera. Ported from MrEikka/jaxe via iceboerg00/larp-amd (GPL-3.0-or-later).
+pub(crate) struct XefgInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let i = held(&SUBMITTED).take()?;
+    let camera = i
+        .camera
+        .as_ref()
+        .and_then(|c| View::of(c, &i))
+        .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        camera,
+    })
+}
+
+/// The state our input copies rest in between lists.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
 
 type M4 = [[f64; 4]; 4];
 
@@ -1105,6 +1198,157 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
+/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
+/// single graphics queue, and off on native Windows).
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    /// Pending GPU fence observations: `(fence_value, is_generated, was_injected)`.
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    /// Updates smoothed command-list count from the completed frame and returns
+    /// the next frame's injection threshold (0 when midframe pacing should not arm).
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    /// Records one completed GPU present timestamp and nudges `split_frac` so
+    /// `Gen -> Kept` and `Kept -> Gen` converge to an equal 50/50 split.
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+/// Called on the graphics submission thread right after a batch of `n_lists`
+/// command lists has been sent to `GRAPHICS` (with no `Host` lock held).
+/// When `LARP_FG_MIDFRAME` is active and `Kept(N)` is still waiting while Frame N+1
+/// crosses the self-calibrated GPU-work midpoint, injects `Kept(N)` directly
+/// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
+/// GPU frame evenly on a single graphics queue.
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1142,6 +1386,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: Midframe::new(),
         })
     }
 
@@ -1281,6 +1526,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1671,6 +1917,10 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    if crate::xefg::presents() {
+        // Intel's swap chain generates (`crate::xefg`): one generator at a time.
+        return false;
+    }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -1983,7 +2233,18 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
     // The steps start when the card has made that picture (`pacer`).
     p.anchor = pace_from_made().then_some((p.sent, now));
     let step = p.interval / (each + 1);
@@ -1999,8 +2260,10 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
@@ -2023,6 +2286,11 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && midframe_on()
+        {
+            p.mid.drain_completed(&p.fence);
+        }
         // Wait for the first generated picture before pacing waiting pictures,
         // checking its fence every half millisecond.
         if let Some(p) = presenting.as_mut()
@@ -2031,10 +2299,29 @@ fn pacer() {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
             let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = pace_anchor_limit(p.interval, p.waiting.len());
-            if made || took >= most {
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
-                anchor_deadlines(&mut p.waiting, since, took.min(most));
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        // Shallow GPU queue (CPU-bound / capped / menu): let the CPU timer pace it.
+                        MIDFRAME_TARGET.store(0, Release);
+                        anchor_deadlines(&mut p.waiting, since, took);
+                    } else {
+                        // Deep GPU queue (GPU-bound): keep midframe injection armed so
+                        // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
+                        // push timer deadline out as a pause/stall safety net only.
+                        let safety = since + p.interval.mul_f32(1.5);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
+                }
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2044,19 +2331,36 @@ fn pacer() {
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => WAITING
+                .wait_timeout(presenting, Duration::from_micros(500))
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing {
+                        (at - now).min(Duration::from_micros(500))
+                    } else {
+                        at - now
+                    };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }
@@ -2293,5 +2597,60 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod midframe_tests {
+    use super::{Duration, Instant, Midframe};
+
+    #[test]
+    fn midframe_converges_when_kept_too_late_or_too_early() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        // Simulate Kept consistently finishing too late (20 ms after Gen, 5 ms before next Gen).
+        for _ in 0..10 {
+            t += Duration::from_millis(20);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(5);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac < 0.35, "split_frac should move earlier when Kept lands late: {}", mid.split_frac);
+        assert!(mid.split_frac >= 0.10, "split_frac must stay clamped >= 0.10");
+
+        // Now simulate Kept consistently finishing too early (4 ms after Gen, 21 ms before next Gen).
+        let before = mid.split_frac;
+        for _ in 0..40 {
+            t += Duration::from_millis(4);
+            mid.record_gpu_completion(t, false, true);
+            t += Duration::from_millis(21);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert!(mid.split_frac > before + 0.30, "split_frac should move later when Kept lands early: {}", mid.split_frac);
+        assert!(mid.split_frac <= 0.90, "split_frac must stay clamped <= 0.90");
+    }
+
+    #[test]
+    fn midframe_ignores_timer_frames_for_split_adjustment() {
+        let mut mid = Midframe::new();
+        let mut t = Instant::now();
+        mid.record_gpu_completion(t, true, false);
+        for _ in 0..10 {
+            t += Duration::from_millis(22);
+            mid.record_gpu_completion(t, false, false);
+            t += Duration::from_millis(3);
+            mid.record_gpu_completion(t, true, false);
+        }
+        assert_eq!(mid.split_frac, 0.50, "non-injected timer frames must not alter split_frac");
+    }
+
+    #[test]
+    fn midframe_arms_only_for_2x_with_enough_lists() {
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames should not arm midframe");
+        assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
+        let target = mid.arm_for_next_frame(200, 1);
+        assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
     }
 }

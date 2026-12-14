@@ -18,6 +18,9 @@ fn main() {
     println!("cargo:rerun-if-changed=agility-gnu.def");
     println!("cargo:rerun-if-env-changed=MINIXS_GIT_SHA");
     println!("cargo:rerun-if-env-changed=MINIVI_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=MINIXS_VERSION");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF");
+    println!("cargo:rerun-if-env-changed=GITHUB_REF_NAME");
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV");
     if target_env.as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -65,6 +68,50 @@ fn emit_git_sha() {
         .unwrap_or_else(|| "dev".to_owned());
     println!("cargo:rustc-env=MINIXS_GIT_SHA={sha}");
     println!("cargo:rustc-env=MINIVI_GIT_SHA={sha}");
+
+    let raw_ver = std::env::var("MINIXS_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let is_tag = std::env::var("GITHUB_REF")
+                .ok()
+                .is_some_and(|r| r.starts_with("refs/tags/v"));
+            if !is_tag {
+                return None;
+            }
+            std::env::var("GITHUB_REF_NAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("git")
+                .args(["describe", "--tags", "--exact-match", "--match", "v[0-9]*", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            Command::new("git")
+                .args(["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"])
+                .current_dir(&repo)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "2.1.2".to_owned());
+    let ver = raw_ver
+        .strip_prefix('v')
+        .or_else(|| raw_ver.strip_prefix('V'))
+        .unwrap_or(&raw_ver);
+    let ver = if ver.is_empty() { "2.1.2" } else { ver };
+    println!("cargo:rustc-env=MINIXS_VERSION={ver}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -132,7 +179,7 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, extra_args: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args([
@@ -146,6 +193,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
             "-O3",
             "-Qstrip_reflect",
         ])
+        .args(extra_args)
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -173,6 +221,31 @@ fn parallel_jobs() -> usize {
         return n.clamp(1, 16);
     }
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
+}
+
+fn supports_quad_mask(path: &Path) -> bool {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if src.contains("LARP_QUAD_MASK") {
+        return true;
+    }
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include")
+            && let Some(start) = rest.find('"')
+            && let Some(end) = rest[start + 1..].find('"')
+        {
+            let inc = dir.join(&rest[start + 1..start + 1 + end]);
+            if std::fs::read_to_string(&inc).is_ok_and(|s| s.contains("LARP_QUAD_MASK")) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn copy_if_newer(from: &Path, to: &Path) -> Result<(), String> {
@@ -206,7 +279,7 @@ fn replacements() {
         let mut include = None;
         newest_include(&shaders, &mut include);
         let mut failed: Vec<String> = Vec::new();
-        let mut jobs: Vec<(&Path, PathBuf, &'static str)> = Vec::new();
+        let mut jobs: Vec<(&Path, PathBuf, &'static str, &'static [&'static str])> = Vec::new();
         let mut embed_dxil: Vec<(PathBuf, String)> = Vec::new();
         for path in &files {
             let (Some(name), Some(kind)) = (
@@ -247,9 +320,19 @@ fn replacements() {
             let up_to_date =
                 modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include);
             if !up_to_date {
-                jobs.push((path.as_path(), to.clone(), profile));
+                jobs.push((path.as_path(), to.clone(), profile, &[]));
             }
             embed_dxil.push((to, file_name));
+            if profile == "ps_6_6" && supports_quad_mask(path) {
+                let quad_name = format!("{name}.quad.dxil");
+                let quad_to = out.join(&quad_name);
+                let quad_up = modified(&quad_to)
+                    .is_some_and(|made| Some(made) >= from && Some(made) >= include);
+                if !quad_up {
+                    jobs.push((path.as_path(), quad_to.clone(), profile, &["-DLARP_QUAD_MASK=1"]));
+                }
+                embed_dxil.push((quad_to, quad_name));
+            }
         }
         if !jobs.is_empty() {
             let compiler = dxc();
@@ -258,9 +341,9 @@ fn replacements() {
             const HEAVY_SHADER_BYTES: u64 = 150 * 1024;
             let (serial_jobs, parallel_jobs_list): (Vec<_>, Vec<_>) = jobs
                 .into_iter()
-                .partition(|(from, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
-            for (from, to, profile) in serial_jobs {
-                if let Err(e) = compile(&compiler, from, &to, profile) {
+                .partition(|(from, _, _, _)| std::fs::metadata(from).is_ok_and(|m| m.len() > HEAVY_SHADER_BYTES));
+            for (from, to, profile, extra) in serial_jobs {
+                if let Err(e) = compile(&compiler, from, &to, profile, extra) {
                     failed.push(e);
                 }
             }
@@ -273,10 +356,10 @@ fn replacements() {
                         scope.spawn(|| {
                             loop {
                                 let index = next.fetch_add(1, Ordering::Relaxed);
-                                let Some(&(from, ref to, profile)) = parallel_jobs_list.get(index) else {
+                                let Some(&(from, ref to, profile, extra)) = parallel_jobs_list.get(index) else {
                                     break;
                                 };
-                                if let Err(e) = compile(&compiler, from, to, profile) {
+                                if let Err(e) = compile(&compiler, from, to, profile, extra) {
                                     compile_failed.lock().unwrap().push((index, e));
                                 }
                             }

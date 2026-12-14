@@ -21,6 +21,8 @@ mod play;
 mod run;
 mod shader;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -37,8 +39,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[derive(Parser)]
 #[command(
     name = "MiniXS",
-    version = concat!("2.1.0 (", env!("MINIXS_GIT_SHA"), ")"),
-    about = "MiniXS v2.1.0 - Windows Direct3D 12 console compatibility runtime"
+    version = concat!(env!("MINIXS_VERSION"), " (", env!("MINIXS_GIT_SHA"), ")"),
+    about = concat!("MiniXS v", env!("MINIXS_VERSION"), " - Windows Direct3D 12 console compatibility runtime")
 )]
 struct Cli {
     /// Display language (e.g. en, de, fr, es, pl, pt-BR, tr, zh-CN, zh-TW, auto).
@@ -92,11 +94,27 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
-    #[command(visible_alias = "shaders")]
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
         /// else the newest Windows SDK's).
+        #[arg(long)]
+        validate: bool,
+        /// Also create a host D3D12 pipeline for each emitted shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Print one line per program and outcome.
+        #[arg(long)]
+        list: bool,
+        /// Worker threads (default: every logical core).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Compatibility entry point for `MiniXS-Launcher` v1 shader warmup (`shaders <dir>`).
+    /// Runs offline diagnostics only when `--validate`, `--pipelines`, or `--list` is passed.
+    Shaders {
+        paths: Vec<PathBuf>,
+        /// Check emitted DXIL with dxil.dll's validator.
         #[arg(long)]
         validate: bool,
         /// Also create a host D3D12 pipeline for each emitted shader.
@@ -141,7 +159,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Launch a title with MiniVI-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
+    /// Launch a title with MiniXS-Launcher / GTAVI-Bench CLI flags and `VICTORY_*` compatibility.
     Play(play::PlayArgs),
     /// Download and install Microsoft Direct3D 12 Agility SDK 1.620.2 (`D3D12Core.dll` and
     /// `d3d12SDKLayers.dll`) into `D3D12\` beside `MiniXS.exe`.
@@ -150,32 +168,32 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for `MiniVI-Launcher` setup compatibility.
+    /// Download NVIDIA Streamline + DLSS / DLSS-G DLLs for `MiniXS-Launcher` setup compatibility.
     GetDlss {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download AMD FidelityFX SDK DX12 DLLs for `MiniVI-Launcher` setup compatibility.
+    /// Download AMD FidelityFX SDK DX12 DLLs for `MiniXS-Launcher` setup compatibility.
     GetFsr {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Download MFG Unlocker v1.7.2 for `MiniVI-Launcher` setup compatibility.
+    /// Download MFG Unlocker v1.7.2 for `MiniXS-Launcher` setup compatibility.
     GetMfg {
         /// Optional destination folder override.
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Translate shaders across title files (`MiniVI-Launcher` preload compatibility).
+    /// Translate shaders across title files (`MiniXS-Launcher` preload compatibility).
     Preload {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
     },
-    /// Compatibility entry point for `MiniVI-Launcher` v1 pipeline warming (`warm --used`).
+    /// Compatibility entry point for `MiniXS-Launcher` v1 pipeline warming (`warm --used`).
     Warm {
         #[arg(long)]
         jobs: Option<NonZeroUsize>,
@@ -194,6 +212,19 @@ enum Command {
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -468,6 +499,22 @@ pub fn run_cli() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::Shaders {
+            paths,
+            validate,
+            pipelines,
+            list,
+            jobs,
+        } => {
+            if validate || pipelines || list {
+                if let Some(n) = std::env::var("LARP_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+                    larp_hle::translate_as_host(n);
+                }
+                translate::run(paths, validate, pipelines, list, jobs)
+            } else {
+                deps::shaders()
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -513,6 +560,8 @@ pub fn run_cli() -> Result<()> {
         Command::Warm { used, .. } => deps::warm(used),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
@@ -570,7 +619,11 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from(["MiniXS", "shaders", "shaders_dir"]).map(|c| c.command),
-            Ok(Command::Translate { .. })
+            Ok(Command::Shaders { validate: false, pipelines: false, list: false, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["MiniXS", "shaders", "--validate", "shaders_dir"]).map(|c| c.command),
+            Ok(Command::Shaders { validate: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["MiniXS", "translate", "shaders_dir"]).map(|c| c.command),
@@ -707,20 +760,20 @@ mod tests {
         let b_8_4k = resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_8gb).0.unwrap();
         let b_8_1440 = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_8gb).0.unwrap();
         let b_8_1080 = resolve_run_auto_stream_budget_res(true, true, true, Some(1920 * 1080), None, None, vram_8gb).0.unwrap();
-        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k);
+        assert!(b_8_1080 > b_8_1440 && b_8_1440 > b_8_4k && b_8_4k == 1930);
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(3936)
+            Some(4437)
         );
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, false, Some(3840 * 2160), None, None, vram_12gb)
                 .0,
-            Some(4251)
+            Some(4761)
         );
         let b_12_1440_on = resolve_run_auto_stream_budget_res(true, true, true, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
         let b_12_1440_off = resolve_run_auto_stream_budget_res(true, true, false, Some(2560 * 1440), None, None, vram_12gb).0.unwrap();
-        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 3936);
+        assert!(b_12_1440_off > b_12_1440_on && b_12_1440_on > 4437);
         // Explicit overrides remain untouched even at 4K.
         assert_eq!(
             resolve_run_auto_stream_budget_res(true, true, true, Some(3840 * 2160), Some(0), None, |_| {

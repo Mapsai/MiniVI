@@ -26,7 +26,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -153,11 +153,20 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
-    tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let seeks = seek_penalty(&file);
+    tracing::debug!(
+        path = name,
+        iid = iid_text(iid),
+        seek_penalty = ?seeks,
+        "dstorage: file opened"
+    );
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, seeks, id),
+    );
     put(out, file)
 }
 
@@ -283,9 +292,137 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Handles the workers read through, reopened from `file` and given
+    /// back after each read. A synchronous handle runs one read at a time,
+    /// so workers sharing `file` would wait for each other's reads.
+    readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: `file` is on a drive that seeks (or one
+    /// the host can't tell), or the host refused to reopen it. Reads that
+    /// find `readers` empty go through `file`, one at a time as before.
+    no_readers: AtomicBool,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+}
+
+impl File {
+    /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
+    /// host can't tell). Reads go side by side only where it's known not to.
+    fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+        }
+    }
+
+    /// A handle of its own for one read: a returned one, else `file`
+    /// reopened (`None` if the host refuses; read through `file` then).
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the new one is ours alone.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(
+                    error = %std::io::Error::last_os_error(),
+                    "dstorage: reopening a file failed"
+                );
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+}
+
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+        STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c == u16::from(b'\\'))
+        .nth(3)?
+        .0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -346,6 +483,13 @@ impl Drop for Queue {
 
 type QueueRef = *const Instance<Queue>;
 
+/// What a request reports when running it panicked on a worker
+/// ([`execute_guarded`], [`landed_guarded`]): the worker fails it rather than
+/// dying with the job's staging still charged, its status unwritten and
+/// `close_lane` waiting on its `running` set forever. `E_FAIL`: a fault on
+/// our side, not a malformed request.
+const WORKER_PANICKED: HRESULT = 0x8000_4005_u32 as i32;
+
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
@@ -357,7 +501,8 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
@@ -387,9 +532,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -403,7 +548,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, Request, Stamp, Option<Destination>, Option<FileHold>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -424,6 +569,8 @@ struct Job {
     request: Request,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
+    /// Its file, kept open until the job is dropped.
+    _file: Option<FileHold>,
     staging: u64,
     queued: Stamp,
 }
@@ -492,9 +639,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -514,7 +661,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        crate::modules::placement::background_thread();
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
@@ -572,39 +722,107 @@ fn work(scheduler: &'static Scheduler) {
     let _ = init_worker_priority();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Once execute() returns, staging bytes are no longer needed; release
-        // them before detile/copy work in mips::landed() so queued lanes can proceed.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
-            }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        lanes = stats::locked(|| scheduler.lock());
-        lanes.finish(&job, result.map(drop));
+        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+    }
+}
+
+/// Runs one started job to its finish: the request, the early staging
+/// release for a buffer destination, the mip landing, then `finish`.
+/// A panic in the request or the landing fails the request
+/// ([`WORKER_PANICKED`]) instead of killing this worker, so `finish` runs on
+/// every path and the job's staging is released exactly once (the early
+/// release zeroes `job.staging`, or `finish` subtracts it). Returns the lock `finish` left held, which `work` takes its next job under.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    stats::started(job.queued);
+    let mut result = execute_guarded(&job, execute);
+    // Once execute() returns, staging bytes are no longer needed; release
+    // them before detile/copy work in mips::landed() so queued lanes can proceed.
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let mut lanes = scheduler.lock();
+        lanes.release_staging(&mut job);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
     }
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    if let Some(into) = job.into.take()
+        && landed_guarded(&job, into, result.is_ok(), landed)
+        && result.is_ok()
+    {
+        result = Err(WORKER_PANICKED);
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    let mut lanes = stats::locked(|| scheduler.lock());
+    lanes.finish(&job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    lanes
+}
+
+/// `execute` with its panic caught and said: the request fails
+/// ([`WORKER_PANICKED`]). It runs without the scheduler lock and only reads
+/// the job, so unwinding leaves nothing locked or borrowed.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref())))
+        .unwrap_or_else(|payload| {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                "dstorage: a read panicked; failing the request and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
+        })
+}
+
+/// `landed` with its panic caught and said; true if it panicked.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) else {
+        return false;
+    };
+    tracing::error!(
+        lane = job.lane,
+        seq = job.seq,
+        ok,
+        destination_size = job.request.destination_size,
+        name = text(job.request.name),
+        panic = panic_text(&*payload),
+        "dstorage: landing a read panicked; failing the request and keeping the worker"
+    );
+    true
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown")
 }
 
 impl Lanes {
@@ -637,7 +855,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, ..) = l.reads.front()?;
                 Some((key(id, l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -667,7 +885,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, ..) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(id, l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -684,7 +902,7 @@ impl Lanes {
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into, file) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -698,6 +916,7 @@ impl Lanes {
             seq,
             request,
             into,
+            _file: file,
             staging,
             queued,
         })
@@ -744,7 +963,7 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into, file) => lane.reads.push_back((seq, request, now, into, file)),
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -759,7 +978,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -820,10 +1039,21 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let mut aborted: Vec<Destination> = Vec::new();
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, dest, ..) = command {
+            destinations.remove(r.address_destination());
+            if let Some(d) = dest {
+                aborted.push(d);
+            }
+        }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, dest, _) in lane.reads.drain(..) {
+        destinations.remove(r.address_destination());
+        if let Some(d) = dest {
+            aborted.push(d);
+        }
+    }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -833,6 +1063,10 @@ fn close_lane(id: u64) {
     }
     lanes.lanes.remove(&id);
     scheduler.finished.notify_all();
+    drop(lanes);
+    for dest in aborted {
+        larp_gpu::mips::landed(dest, false);
+    }
 }
 
 /// A read request as the title builds it, 0x48 bytes.
@@ -898,8 +1132,33 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(Request, Option<Destination>, Option<FileHold>),
     Status(Status),
+}
+
+/// A reference on a file a queued read names. The title may release its
+/// file once it has enqueued the read, so the read holds one of its own
+/// until it has run or is dropped unrun: a file freed under a queued read
+/// would be read (and its handles used) after it is gone.
+struct FileHold(*mut Instance<File>);
+
+impl FileHold {
+    /// The hold for `request`'s file: none for a memory source, a null one,
+    /// or options a read refuses (its source is then never read as a file).
+    fn of(request: &Request) -> Option<Self> {
+        if request.options & !(ZLIB | BCPACK) != 0 || request.source.is_null() {
+            return None;
+        }
+        let file = request.source.cast_mut().cast::<Instance<File>>();
+        add_ref_instance(file);
+        Some(FileHold(file))
+    }
+}
+
+impl Drop for FileHold {
+    fn drop(&mut self) {
+        release(self.0);
+    }
 }
 
 
@@ -932,7 +1191,8 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    let file = FileHold::of(&request);
+    queue(this, Command::Read(request, into, file));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -989,6 +1249,10 @@ fn queue(this: QueueRef, command: Command) {
     let mut lanes = scheduler.lock();
     loop {
         let Some(lane) = lanes.lanes.get(&id).filter(|l| !l.closed) else {
+            drop(lanes);
+            if let Command::Read(_, Some(dest), ..) = command {
+                larp_gpu::mips::landed(dest, false);
+            }
             return; // closed: dropped (a status releases its array)
         };
         // One slot stays free, as the console's count of empty slots says.
@@ -1011,7 +1275,7 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(r, ..) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
 }
 
@@ -1050,6 +1314,18 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
+    // HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT = 1455) = 0x800705AF.
+    if (hr as u32) == 0x8007_05AF {
+        static COMMIT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !COMMIT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::error!(
+                code = "MXS-101",
+                hr = "0x800705af",
+                "[MXS-101] DirectStorage read failed due to Windows commit/pagefile exhaustion (0x800705AF): \
+                 free 20+ GB on C:\\, clear old cache blobs (keep used-pipelines.txt), or enlarge Windows pagefile"
+            );
+        }
+    }
     hr
 }
 
@@ -1213,8 +1489,8 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: a file object we created; the queued read holds it open
+    // (`FileHold`) until the request completes.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -1362,12 +1638,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
         return Ok(());
     }
-    // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    // SAFETY: a file object we created; the queued read holds it open (`FileHold`).
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let reader = state.reader();
+    let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
-    loop {
+    let read = loop {
         if done == out.len() {
             break Ok(());
         }
@@ -1376,7 +1652,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
         }
+    };
+    if let Some(reader) = reader {
+        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
+    read
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1492,6 +1772,223 @@ mod queue_tests {
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 
+    /// Workers reading one file at once each read through a handle of
+    /// their own, which is kept for the next read.
+    #[test]
+    fn concurrent_reads_of_a_file_take_handles_of_their_own() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::File::open(&path).unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
+        let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+        assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+        // Each its own file object (a duplicated handle would share one, and
+        // its reads would still wait for each other): positions are apart.
+        use std::io::Seek;
+        a.seek(std::io::SeekFrom::Start(9)).unwrap();
+        assert_eq!(b.stream_position().unwrap(), 0);
+        state.readers.lock().unwrap().extend([a, b]);
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: file.cast_const(),
+            offset: 40,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let mut out = [0u8; 16];
+        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(out[..], bytes[40..56]);
+        let mut past = [0u8; 32];
+        assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
+        // SAFETY: created above and not shared.
+        assert_eq!(
+            unsafe { &*file.cast::<Instance<File>>() }
+                .state
+                .readers
+                .lock()
+                .unwrap()
+                .len(),
+            2
+        );
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Only a drive known not to seek reads side by side: one that seeks,
+    /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn only_a_drive_known_not_to_seek_reads_side_by_side() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for (seeks, side_by_side) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let state = File::new(std::fs::File::open(&path).unwrap(), seeks, None);
+            assert_eq!(state.reader().is_some(), side_by_side, "{seeks:?}");
+            let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+            let request = Request {
+                options: 0,
+                destination: std::ptr::null_mut(),
+                _page_offset: 0,
+                destination_size: 16,
+                source: file.cast_const(),
+                offset: 8,
+                source_size: 16,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(out[..], bytes[8..24]);
+            // A reopened handle is kept for the next read; none is opened otherwise.
+            // SAFETY: created above and not shared.
+            let kept = unsafe { &*file.cast::<Instance<File>>() }
+                .state
+                .readers
+                .lock()
+                .unwrap()
+                .len();
+            assert_eq!(kept, usize::from(side_by_side), "{seeks:?}");
+            release::<File>(file.cast());
+        }
+
+        // The real query, through `open_file`: the file starts the way
+        // `File::new` says for whatever this drive answers.
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(
+            open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw),
+            0
+        );
+        // SAFETY: just created and not shared.
+        let state = &unsafe { &*raw.cast::<Instance<File>>() }.state;
+        assert_eq!(
+            state.no_readers.load(Ordering::Relaxed),
+            seek_penalty(&state.file) != Some(false)
+        );
+        release::<File>(raw.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file the host refuses to reopen (here: held without sharing)
+    /// stops trying and reads through its own handle, to the end and past.
+    #[test]
+    fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path =
+            std::env::temp_dir().join(format!("larp-dstorage-unshared-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..64u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let state = File {
+            file: std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap(),
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(false),
+            id: None,
+        };
+        assert!(state.reader().is_none());
+        assert!(state.no_readers.load(Ordering::Relaxed));
+
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = |offset| Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 16,
+            source: file.cast_const(),
+            offset,
+            source_size: 16,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        for _ in 0..2 {
+            let mut out = [0u8; 16];
+            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(out[..], bytes[48..64]);
+            assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
+        }
+        // SAFETY: created above and not shared.
+        assert!(
+            unsafe { &*file.cast::<Instance<File>>() }
+                .state
+                .readers
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The title may release its file as soon as it has enqueued a read of
+    /// it: the queued read keeps the file open until it has run, and one
+    /// dropped unrun (its queue closed) lets it go.
+    #[test]
+    fn a_queued_read_keeps_its_file_open_after_the_title_releases_it() {
+        use std::os::windows::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-held-file-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..32u8).map(|b| b ^ 0x5a).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(open_file(std::ptr::null(), wide.as_ptr(), std::ptr::null(), &mut raw), S_OK);
+        let file: *mut Instance<File> = raw.cast();
+        // SAFETY: the test's own reference keeps the file alive for these reads.
+        let refs = || unsafe { &*file }.refs.load(Ordering::Acquire);
+        add_ref_instance(file);
+
+        let q = queue_for_test();
+        let mut out = [0u8; 32];
+        let read = Request {
+            options: 0, destination: out.as_mut_ptr().cast(), _page_offset: 0, destination_size: 32,
+            source: file.cast_const().cast(), offset: 0, source_size: 32, intermediate_size: 0, tag: 0,
+            name: std::ptr::null(),
+        };
+        enqueue_request(q, &read);
+        assert_eq!(refs(), 3, "the title's, the test's and the queued read's");
+        release(file);
+
+        let scheduler = scheduler().unwrap();
+        let job = {
+            let mut lanes = scheduler.lock();
+            // SAFETY: the test holds its queue until `release`.
+            lanes.submit(unsafe { (*q).state.id });
+            lanes.start().expect("the submitted read")
+        };
+        assert!(execute(&job.request, job.into.as_ref()).is_ok());
+        assert_eq!(out[..], bytes[..]);
+        scheduler.lock().finish(&job, Ok(()));
+        drop(job);
+        assert_eq!(refs(), 1, "the read that ran let its file go");
+
+        enqueue_request(q, &read);
+        assert_eq!(refs(), 2);
+        close(q);
+        assert_eq!(refs(), 1, "the read dropped unrun let its file go");
+
+        release(q);
+        release(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
         let mut raw = std::ptr::null_mut();
@@ -1573,9 +2070,9 @@ mod queue_tests {
             staging: STAGING,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
         };
         lanes.lanes.insert(
             1,
@@ -1584,7 +2081,7 @@ mod queue_tests {
                 capacity: 8,
                 clock: 0,
                 unsubmitted: Vec::new(),
-                reads: VecDeque::from([(1, req_big, Stamp::now(), Some(Destination::Title))]),
+                reads: VecDeque::from([(1, req_big, Stamp::now(), Some(Destination::Title), None)]),
                 statuses: VecDeque::new(),
                 running: BTreeMap::new(),
                 failures: BTreeMap::new(),
@@ -1598,7 +2095,7 @@ mod queue_tests {
                 capacity: 8,
                 clock: 10,
                 unsubmitted: Vec::new(),
-                reads: VecDeque::from([(2, req_small, Stamp::now(), Some(Destination::Title))]),
+                reads: VecDeque::from([(2, req_small, Stamp::now(), Some(Destination::Title), None)]),
                 statuses: VecDeque::new(),
                 running: BTreeMap::new(),
                 failures: BTreeMap::new(),
@@ -1670,9 +2167,9 @@ mod queue_tests {
             staging,
             starved: false,
             blocked: None,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
         }
     }
 
@@ -1691,13 +2188,70 @@ mod queue_tests {
         }
     }
 
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane with its one read started (16 staging bytes
+    /// held, the job in `running`), for `run_job`.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job) {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(test_req(16, 0), into, None));
+        lanes.submit(1);
+        let scheduler = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        let job = scheduler.lock().start().expect("the submitted read");
+        assert_eq!(scheduler.lock().staged, 16);
+        (scheduler, job)
+    }
+
+    /// What `run_job` leaves on every path: no staging held, nothing running
+    /// (the set `close_lane` waits on), the request's result recorded.
+    fn assert_lane_freed(scheduler: &Scheduler, failure: Option<HRESULT>) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "close_lane would wait forever");
+        assert_eq!(lanes.lanes[&1].failures.values().next().copied(), failure);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_staging() {
+        let (scheduler, job) = scheduler_with_started_read(None);
+        drop(run_job(&scheduler, job, panicking_execute, quiet_landed));
+        assert_lane_freed(&scheduler, Some(WORKER_PANICKED));
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_staging() {
+        let (scheduler, job) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, panicking_landed));
+        assert_lane_freed(&scheduler, Some(WORKER_PANICKED));
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
+        assert_lane_freed(&scheduler, None);
+    }
+
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
         lanes
             .lanes
             .get_mut(&id)
             .unwrap()
             .unsubmitted
-            .push(Command::Read(test_req(source_size, 0), None));
+            .push(Command::Read(test_req(source_size, 0), None, None));
         lanes.submit(id);
     }
 

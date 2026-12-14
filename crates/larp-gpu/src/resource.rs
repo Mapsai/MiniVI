@@ -330,7 +330,7 @@ pub(crate) fn stands_in(this: This) -> bool {
     }
     let own = pc_format(resource(this).desc.format);
     let stand_in = target_format(own);
-    stand_in != own && hosted_ref(this, true).is_some_and(|(host, _)| host.format == stand_in)
+    stand_in != own && hosted_ref(this, true).is_some_and(|host| host.format == stand_in)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -372,10 +372,11 @@ pub(crate) struct Twin {
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
-    /// formats and a 32-bit float otherwise. No host colour format holds
-    /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// formats and a 32-bit float otherwise. Created lazily on first
+    /// `twin_plane_resource` call so depth-stencil textures whose UAV passes
+    /// only touch stencil never pay for an unused depth-plane twin.
+    plane: std::sync::OnceLock<Option<std::sync::Arc<HostTexture>>>,
+    plane_desc: Option<ResourceDesc>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -383,6 +384,52 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// Returns the depth-plane twin if already materialized (without creating it).
+    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.get().and_then(|p| p.as_ref())
+    }
+
+    /// Materializes the depth-plane twin on first UAV request (`twin_plane_resource`).
+    fn ensure_plane(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane
+            .get_or_init(|| {
+                let d = self.plane_desc?;
+                let host = crate::host::host()?;
+                use windows::Win32::Graphics::Direct3D12::*;
+                const UNORDERED_ACCESS: u32 = 0x8;
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                let mut texture: Option<ID3D12Resource> = None;
+                // SAFETY: `d` is a valid host-layout texture description.
+                let made = unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        (&raw const d).cast(),
+                        D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                        None,
+                        &mut texture,
+                    )
+                };
+                if let Err(e) = made {
+                    tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+                }
+                texture.map(|texture| {
+                    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+                    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+                    crate::host::name(&texture, || {
+                        format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+                    });
+                    std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+                })
+            })
+            .as_ref()
+    }
 }
 
 impl Drop for Twin {
@@ -403,6 +450,31 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Returns the colour twin of depth+UAV texture `this`, creating it lazily
+/// only when `make` is true (first UAV view or first `UNORDERED_ACCESS`
+/// barrier). Depth+UAV textures that are never UAV-accessed allocate zero twin
+/// VRAM.
+pub(crate) fn twin_for(this: This, make: bool) -> Option<std::sync::Arc<Twin>> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.desc.flags & 6 != 6 {
+        return None;
+    }
+    if let Some(twin) = r.host.twin.get() {
+        return twin.clone();
+    }
+    if !make {
+        return None;
+    }
+    let host = hosted_ref(this, true)?;
+    r.host
+        .twin
+        .get_or_init(|| twin_texture(&r.desc, &host.texture))
+        .clone()
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,
@@ -410,8 +482,16 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted_ref(this, true)?;
-    let twin = twin.as_ref()?;
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.desc.flags & 6 != 6 {
+        return None;
+    }
+    let host = hosted_ref(this, true)?;
+    let twin = r
+        .host
+        .twin
+        .get_or_init(|| twin_texture(&r.desc, &host.texture))
+        .as_ref()?;
     #[cfg(feature = "diagnostics")]
     twin.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
     Some(&twin.colour.texture)
@@ -425,9 +505,17 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted_ref(this, true)?;
-    let twin = twin.as_ref()?;
-    let plane = twin.plane.as_ref()?;
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.desc.flags & 6 != 6 {
+        return None;
+    }
+    let host = hosted_ref(this, true)?;
+    let twin = r
+        .host
+        .twin
+        .get_or_init(|| twin_texture(&r.desc, &host.texture))
+        .as_ref()?;
+    let plane = twin.ensure_plane()?;
     #[cfg(feature = "diagnostics")]
     twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
     Some(&plane.texture)
@@ -496,6 +584,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -529,37 +618,16 @@ fn twin_texture(
     } else {
         None
     };
-    // The twin of the depth plane of a format with a stencil plane: R16
-    // typeless (53) for the console's 16-bit depth-stencil formats (118 to
-    // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
+    // Defer the depth-plane twin (`plane`) until `twin_plane_resource` is
+    // actually called, keeping its description ready here.
+    let plane_desc = if stencil {
+        let mut pd = d;
+        pd.format = if (118..=120).contains(&desc.format) {
             53
         } else {
             39
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
+        Some(pd)
     } else {
         None
     };
@@ -567,7 +635,8 @@ fn twin_texture(
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
-        plane,
+        plane: std::sync::OnceLock::new(),
+        plane_desc,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
@@ -620,7 +689,7 @@ pub(crate) fn view_format(this: This) -> Option<u32> {
     if this.is_null() {
         return None;
     }
-    let (host, _) = hosted_ref(this, true)?;
+    let host = hosted_ref(this, true)?;
     let own = pc_format(resource(this).desc.format);
     // A stand-in target is typed.
     (host.format != own && host.format != target_format(own)).then_some(own)
@@ -1303,8 +1372,91 @@ struct Layouts {
     each: Vec<u32>,
 }
 
-/// What a title texture has on the host: its host copy and, for a depth
-/// texture shaders also write, the colour twin.
+impl Layouts {
+    fn new(layout: u32) -> Self {
+        Self { all: layout, each: Vec::new() }
+    }
+
+    fn ranges(&self) -> Vec<([u32; 6], u32)> {
+        if self.each.is_empty() {
+            vec![(crate::barriers::WHOLE, self.all)]
+        } else {
+            self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+        }
+    }
+
+    fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            self.all = layout;
+            self.each.clear();
+            return;
+        }
+        let [mips, slices, planes] = shape;
+        let Some(total) = (mips as usize)
+            .checked_mul(slices as usize)
+            .and_then(|n| n.checked_mul(planes as usize))
+        else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        if sub[1] == 0 {
+            let index = sub[0] as usize;
+            if index >= total {
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            if let Some(l) = self.each.get_mut(index) {
+                *l = layout;
+            }
+        } else {
+            // Enhanced-barrier counts can be `u32::MAX` (all remaining), so clamp
+            // with saturating addition before comparing against shape bounds.
+            let p_end = sub[4].saturating_add(sub[5]).min(planes);
+            let s_end = sub[2].saturating_add(sub[3]).min(slices);
+            let m_end = sub[0].saturating_add(sub[1]).min(mips);
+            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+                return;
+            }
+            if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
+                self.all = layout;
+                self.each.clear();
+                return;
+            }
+            if self.each.is_empty() {
+                if self.all == layout {
+                    return;
+                }
+                self.each = vec![self.all; total];
+            }
+            let mips_len = mips as usize;
+            let plane_stride = mips_len * (slices as usize);
+            for plane in sub[4]..p_end {
+                for slice in sub[2]..s_end {
+                    let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
+                    for mip in sub[0]..m_end {
+                        if let Some(l) = self.each.get_mut(row + (mip as usize)) {
+                            *l = layout;
+                        }
+                    }
+                }
+            }
+        }
+        if self.each.iter().all(|&l| l == layout) {
+            self.all = layout;
+            self.each.clear();
+        }
+    }
+}
+
+/// What a title texture has on the host: its host copy and, when lazily
+/// materialized for unordered access, its colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
 
 /// A title texture's host side. The host copy is made when something first
@@ -1314,9 +1466,11 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made. Written once on first use and
-    /// taken out again only when the title releases the resource (`&mut self`).
-    made: std::sync::OnceLock<Made>,
+    /// The host copy once made. Written once on first use and taken out again
+    /// only when the title releases the resource (`&mut self`).
+    made: std::sync::OnceLock<std::sync::Arc<HostTexture>>,
+    /// Lazily materialized colour twin for depth+UAV textures (`flags & 6 == 6`).
+    twin: std::sync::OnceLock<Option<std::sync::Arc<Twin>>>,
     /// Serializes first-use creation of [`Hosted::made`]; never locked once
     /// `made` is initialized.
     init: std::sync::Mutex<()>,
@@ -1581,7 +1735,7 @@ pub(crate) fn cast_at(
     // table's lock is let go: the title releases a texture only after the
     // lists that name it ran, and rewrites the views placed at it.
     match hosted_ref(written, true) {
-        Some((copy, _)) if copy.casts().contains(&format) => Some(Ok((written, copy.clone()))),
+        Some(copy) if copy.casts().contains(&format) => Some(Ok((written, copy.clone()))),
         _ => Some(Err(Left::NotCastable)),
     }
 }
@@ -1662,7 +1816,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// The host side of title texture `this` by reference: made now if it is not
 /// there and `make` says so. Lock-free on the common already-made path.
 /// `None` for buffers and for textures the host refuses.
-fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
+fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a std::sync::Arc<HostTexture>> {
     use std::sync::atomic::Ordering::Relaxed;
     let r = resource(this);
     if r.desc.dimension == BUFFER {
@@ -1712,16 +1866,13 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
-    // One line per depth texture with unordered access: its address is
-    // the one target dumps and the captured frame's list of commands
-    // name.
+    // Depth+UAV colour twin is deferred until first UAV view or UAV barrier
+    // (`twin_for` / `twin_resource` / `twin_plane_resource`).
     if r.desc.flags & 6 == 6 {
         tracing::debug!(
             resource = ?this,
             desc = ?r.desc,
-            twin = twin.is_some(),
-            "depth textures: one with unordered access made"
+            "depth textures: one with unordered access made (twin deferred)"
         );
     }
     let mut host = HostTexture::new(texture, layout);
@@ -1743,7 +1894,7 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
-    let _ = r.host.made.set((host, twin));
+    let _ = r.host.made.set(host);
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
@@ -1774,7 +1925,7 @@ pub(crate) fn host_made<'a>(
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, false).map(|(host, _)| &host.texture)
+    hosted_ref(this, false).map(|host| &host.texture)
 }
 
 /// For the memory line ([`Census::by`]): the kinds of title textures by
@@ -1870,10 +2021,11 @@ pub(crate) fn census() -> Census {
                 _ => 3,
             };
             let title = footprint(&r.desc).map_or(0, |f| f.size) as usize;
-            c.pool_all.push((start, start + title, made.map_or(0, |(host, _)| host.bytes), kind));
+            c.pool_all.push((start, start + title, made.map_or(0, |host| host.bytes), kind));
         }
+        let twin = r.host.twin.get().and_then(|t| t.as_ref());
         match made {
-            Some((host, twin)) => {
+            Some(host) => {
                 let kind = if host.filled { 4 } else { 0 };
                 count[kind] += 1;
                 count[kind + 1] += host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
@@ -1924,7 +2076,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -1966,9 +2118,10 @@ pub(crate) fn census() -> Census {
         let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
         let twin = r
             .host
-            .made
+            .twin
             .get()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|t| t.as_ref())
+            .map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes));
         c.largest.push((
             bytes,
             format!(
@@ -2021,7 +2174,7 @@ impl HostTexture {
             HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         }
         HostTexture {
-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            layouts: std::sync::Mutex::new(Layouts::new(layout)),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,
@@ -2065,47 +2218,13 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
     }
 
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
     }
 
     /// The layout of flattened subresource `subresource` after the lists
@@ -2266,7 +2385,7 @@ pub(crate) fn host_resource<'a>(
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, true).map(|(host, _)| &host.texture)
+    hosted_ref(this, true).map(|host| &host.texture)
 }
 
 /// A title texture's host copy, shared, for a list to hold.
@@ -2274,17 +2393,18 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, true).map(|(host, _)| host.clone())
+    hosted_ref(this, true).cloned()
 }
 
-/// A title texture's host copy and twin, made now if this is its first use,
-/// in one ask ([`hosted_ref`]): what a use passes down to the steps that need
-/// either. Asking is a use.
+/// A title texture's host copy and (if already materialized) its twin, made
+/// now if this is its first use. Never eagerly allocates a depth+UAV twin.
 pub(crate) fn host_side(this: This) -> Option<Made> {
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, true).cloned()
+    let host = hosted_ref(this, true)?.clone();
+    let twin = twin_for(this, false);
+    Some((host, twin))
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve
@@ -2306,7 +2426,7 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    resource(this).host.made.get().map(|h| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2314,7 +2434,7 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
     if this.is_null() {
         return None;
     }
-    hosted_ref(this, false).map(|(host, _)| host.clone())
+    hosted_ref(this, false).cloned()
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -2534,6 +2654,9 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
+                    crate::residency::set_resource(&host.device, &t, priority);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
@@ -2642,6 +2765,7 @@ fn new_resource(
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
+            twin: std::sync::OnceLock::new(),
             init: std::sync::Mutex::new(()),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
@@ -2690,10 +2814,11 @@ impl Drop for Resource {
             }
         }
         let made = self.host.made.take();
+        let twin = self.host.twin.take().flatten();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
-            .is_some_and(|(h, _)| std::sync::Arc::strong_count(h) > 1)
+            .is_some_and(|h| std::sync::Arc::strong_count(h) > 1)
         {
             // Before lists held their textures, this freed a texture that
             // lists not yet run still named (a GPU page fault). (A staged
@@ -2712,11 +2837,11 @@ impl Drop for Resource {
         }
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
-        if let Some((host, twin)) = made {
+        if let Some(host) = made {
             crate::host::retire(host);
-            if let Some(twin) = twin {
-                crate::host::retire(twin);
-            }
+        }
+        if let Some(twin) = twin {
+            crate::host::retire(twin);
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
@@ -3021,7 +3146,7 @@ fn at_handle(
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    let _ = resource.host.made.set((host, None));
+    let _ = resource.host.made.set(host);
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3054,7 +3179,7 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = r.host.made.get().cloned();
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3102,7 +3227,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted_ref`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r.host.made.get().map(|h| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",
@@ -4208,5 +4333,76 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::Layouts;
+
+    #[test]
+    fn stated_saturates_overflowing_subresource_ranges() {
+        let shape = [4, 3, 2];
+        let mut layouts = Layouts::new(10);
+
+        layouts.stated(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges.len(), 24);
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[1].1, 20);
+        assert_eq!(ranges[2].1, 20);
+        assert_eq!(ranges[3].1, 20);
+        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
+
+        layouts.stated(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[0].1, 10);
+        assert_eq!(ranges[4].1, 30);
+        assert_eq!(ranges[8].1, 30);
+        assert_eq!(ranges[12].1, 10);
+
+        layouts.stated(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
+        let ranges = layouts.ranges();
+        assert_eq!(ranges[12].1, 40);
+        assert_eq!(ranges[16].1, 10);
+    }
+
+    #[test]
+    fn stated_collapses_full_ranges_and_whole_barrier() {
+        let shape = [3, 2, 2];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [0, 3, 0, 2, 0, 2], 7);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
+
+        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 8);
+        assert_eq!(layouts.ranges().len(), 12);
+
+        layouts.stated(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
+
+        layouts.stated(shape, [1, 0, 0, 0, 0, 0], 6);
+        assert_eq!(layouts.ranges().len(), 12);
+        layouts.stated(shape, crate::barriers::WHOLE, 9);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
+    }
+
+    #[test]
+    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
+        let shape = [4, 2, 1];
+        let mut layouts = Layouts::new(1);
+
+        layouts.stated(shape, [99, 0, 0, 0, 0, 0], 2);
+        layouts.stated(shape, [4, 1, 0, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 2, 1, 0, 1], 2);
+        layouts.stated(shape, [0, 1, 0, 1, 1, 1], 2);
+        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
+
+        let mut degenerate = Layouts::new(3);
+        degenerate.stated([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+
+        degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
+        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
     }
 }

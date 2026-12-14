@@ -1,10 +1,10 @@
-//! Compatibility layer for `MiniXS.exe play` (`MiniVI-Launcher` and `GTAVI-Bench`).
+//! Compatibility layer for `MiniXS.exe play` (`MiniXS-Launcher` and `GTAVI-Bench`).
 //!
 //! Translates MiniVI v1 / MiniXS flags (`--series-s`, `--res`, `--dlss`, `--framegen`,
 //! `--framegen-ready`, `--fg-type`, `--fps`, `--preload`, `--stream-budget`,
 //! repeatable `--set KEY=VAL`) and `VICTORY_*` environment variables into native
 //! `LARP_*` settings when explicit `LARP_*` overrides are unset, opens a
-//! `minivi-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.1.0 (<sha>)`.
+//! `minixs-play-YYYYMMDD-HHMMSS.log` session log, and stamps `MiniXS v2.1.x (<sha>)`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,10 @@ pub struct PlayArgs {
     /// Run using the Series S hardware profile (`1920x1080` base output).
     #[arg(long)]
     pub series_s: bool,
-    /// Output resolution preset (`4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    /// Output resolution preset (`native`, `4k`, `1440p`, `1440`, `1080to1440`, `1080p`, `900p`, `720p`, or `WxH`).
+    /// `native` (or `desktop`) is the primary display's own size when the title has an output of it.
+    /// A named preset takes the primary display's width when that display is an ultrawide of the
+    /// preset's height (`1440p` on `5120x1440` plans `5120x1440`); a `WxH` is taken as written.
     #[arg(long, value_name = "PRESET")]
     pub res: Option<String>,
     /// Upscaler preset (`dlaa`, `quality`, `balanced`, `performance`, `ultra-quality`, `ultra-performance`, `off`).
@@ -39,7 +42,7 @@ pub struct PlayArgs {
     /// Disable automatic frame generation hook preparation override.
     #[arg(long, hide = true)]
     pub no_framegen_ready: bool,
-    /// Frame generation backend (`dlss`, `fsr`, `mvfg`, `ditto`, `auto`).
+    /// Frame generation backend (`dlss`, `fsr`, `xess`, `mvfg`, `ditto`, `auto`).
     #[arg(long, value_name = "BACKEND")]
     pub fg_type: Option<String>,
     /// Frame-rate cap (`30`, `40`, `60`, etc.).
@@ -254,6 +257,27 @@ pub(crate) fn query_adapter_dedicated_vram(_adapter_spec: Option<&str>) -> Optio
     None
 }
 
+/// Current mode of the primary display in physical pixels, whatever the process's DPI awareness.
+#[cfg(windows)]
+pub(crate) fn query_primary_display_size() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    use windows::core::PCWSTR;
+
+    let mut dm = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: a null device name asks for the primary display, and `dm.dmSize` is initialized.
+    let ok =
+        unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    (ok && dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0).then_some((dm.dmPelsWidth, dm.dmPelsHeight))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn query_primary_display_size() -> Option<(u32, u32)> {
+    None
+}
+
 /// Resolved startup plan computed before initializing logging and launching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlayPlan {
@@ -262,6 +286,8 @@ pub struct PlayPlan {
     pub auto_stream_budget: bool,
     pub card_budget: Option<u64>,
     pub vram_preset_note: Option<String>,
+    /// Says that a named `--res` preset was widened to the ultrawide display.
+    pub display_res_note: Option<String>,
     pub updates: BTreeMap<String, String>,
     pub keys_file: Option<PathBuf>,
     pub live_file: Option<PathBuf>,
@@ -273,9 +299,13 @@ static LIVE_FILE_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// Active play session summary written into `LARP_LIVE_FILE` heartbeats.
 static LIVE_HEADER: OnceLock<String> = OnceLock::new();
 
-/// Returns `"MiniXS v2.1.0 (<short-sha>)"` compiled into this binary.
+/// Returns `"MiniXS v<version> (<short-sha>)"` compiled into this binary.
 pub fn build_stamp() -> String {
-    format!("MiniXS v2.1.0 ({})", env!("MINIXS_GIT_SHA"))
+    format!(
+        "MiniXS v{} ({})",
+        env!("MINIXS_VERSION"),
+        env!("MINIXS_GIT_SHA")
+    )
 }
 
 /// Applies `VICTORY_*` -> `LARP_*` translations for non-`play` invocations too.
@@ -312,21 +342,29 @@ fn apply_runtime_sdk_discovery() {
             dlss_candidates.push(dir.join("streamline"));
             dlss_candidates.push(dir.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
+        if let Some(dlss) = std::env::var_os("LARP_DLSS_PATH").filter(|v| !v.is_empty()) {
+            dlss_candidates.push(PathBuf::from(dlss));
+        }
         if let Some(ref home) = vhome {
             dlss_candidates.push(home.join("nvidia-sdk").join("Streamline").join("bin").join("x64"));
         }
-        if let Some(found) = dlss_candidates.into_iter().find(|d| {
-            d.join("nvngx_dlss.dll").is_file()
-                || d.join("nvngx_dlssg.dll").is_file()
-                || d.join("sl.interposer.dll").is_file()
-        }) {
-            if is_unset("LARP_DLSS_PATH") {
+        if is_unset("LARP_DLSS_PATH") {
+            if let Some(found) = dlss_candidates.iter().find(|d| {
+                d.join("nvngx_dlss.dll").is_file()
+                    || d.join("nvngx_dlssg.dll").is_file()
+                    || d.join("sl.interposer.dll").is_file()
+            }) {
                 // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_DLSS_PATH", &found) };
+                unsafe { std::env::set_var("LARP_DLSS_PATH", found) };
             }
-            if is_unset("LARP_STREAMLINE_DIR") && found.join("sl.interposer.dll").is_file() {
+        }
+        if is_unset("LARP_STREAMLINE_DIR") {
+            if let Some(found) = dlss_candidates
+                .iter()
+                .find(|d| d.join("sl.interposer.dll").is_file())
+            {
                 // SAFETY: invoked synchronously before worker threads read the environment.
-                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", &found) };
+                unsafe { std::env::set_var("LARP_STREAMLINE_DIR", found) };
             }
         }
     }
@@ -367,9 +405,13 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     apply_runtime_sdk_discovery();
 
     let log_dir = resolve_log_dir(&plan.updates, &base);
-    let log_path = log_dir.join(format_play_log_filename(local_timestamp()));
-    larp_core::logging::open_log_file(&log_path)
-        .with_context(|| format!("opening session log {}", log_path.display()))?;
+    let fallback_dir = std::env::temp_dir().join("minixs-logs");
+    let (log_path, log_fallback_note) =
+        open_play_log_with_fallback(&log_dir, &fallback_dir, local_timestamp())
+            .with_context(|| format!("opening session log in {}", log_dir.display()))?;
+    if let Some(note) = &log_fallback_note {
+        println!("{note}");
+    }
 
     let stamp = build_stamp();
     let console_label = if matches!(plan.console, Some(Console::SeriesS)) {
@@ -385,6 +427,11 @@ pub fn prepare_before_logging(args: &PlayArgs) -> Result<PlayPlan> {
     println!("{stamp} | Log: {}", log_path.display());
 
     if let Some(note) = &plan.vram_preset_note {
+        larp_core::logging::write_log_line(&format!("# {note}"));
+        println!("{note}");
+    }
+
+    if let Some(note) = &plan.display_res_note {
         larp_core::logging::write_log_line(&format!("# {note}"));
         println!("{note}");
     }
@@ -466,9 +513,16 @@ fn maybe_apply_keys_script(base: &BTreeMap<String, String>, plan: &mut PlayPlan)
 
 /// Pure planner translating `--set`, `VICTORY_*`, and `play` flags cleanly.
 pub fn build_play_plan(args: &PlayArgs, base_env: &BTreeMap<String, String>) -> Result<PlayPlan> {
-    build_play_plan_with_vram(args, base_env, query_adapter_dedicated_vram)
+    build_play_plan_with_probes(
+        args,
+        base_env,
+        query_adapter_dedicated_vram,
+        query_primary_display_size,
+    )
 }
 
+/// The plan with the adapter's memory given and no display known (named `--res` presets stay 16:9).
+#[cfg(test)]
 fn build_play_plan_with_vram<F>(
     args: &PlayArgs,
     base_env: &BTreeMap<String, String>,
@@ -476,6 +530,19 @@ fn build_play_plan_with_vram<F>(
 ) -> Result<PlayPlan>
 where
     F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+{
+    build_play_plan_with_probes(args, base_env, query_vram, || None)
+}
+
+fn build_play_plan_with_probes<F, D>(
+    args: &PlayArgs,
+    base_env: &BTreeMap<String, String>,
+    query_vram: F,
+    query_display: D,
+) -> Result<PlayPlan>
+where
+    F: FnOnce(Option<&str>) -> Option<(String, u64)>,
+    D: FnOnce() -> Option<(u32, u32)>,
 {
     let mut working = base_env.clone();
     let mut explicit_set = BTreeMap::new();
@@ -497,15 +564,58 @@ where
     for (k, v) in &translated {
         working.insert(k.clone(), v.clone());
     }
+    let mut display_res_note = None;
 
     // Apply CLI flags; explicit `LARP_*` passed via base env or `--set` wins for `LARP_UPSCALER`.
-    if let Some(res) = args.res.as_deref()
+    if let Some(res) = args.res.as_deref().filter(|res| is_native_preset(res)) {
+        // The primary display's own size, when the title has an output of it; otherwise the
+        // resolution is left unset (the title's default), as with no `--res`.
+        if !has_non_empty(base_env, "LARP_RESOLUTION")
+            && !has_non_empty(&explicit_set, "LARP_RESOLUTION")
+        {
+            let display = query_display();
+            match display.and_then(title_output_for) {
+                Some(output) => {
+                    display_res_note = Some(format!(
+                        "play: --res {} planned as {output} (the primary display)",
+                        res.trim()
+                    ));
+                    translated.insert("LARP_RESOLUTION".to_owned(), output.to_owned());
+                }
+                None => {
+                    let found = display.map_or_else(
+                        || "the primary display's size is not known".to_owned(),
+                        |(w, h)| format!("the title has no {w}x{h} output for the primary display"),
+                    );
+                    display_res_note = Some(format!(
+                        "play: --res {}: {found}; the resolution is left at the title's default",
+                        res.trim()
+                    ));
+                }
+            }
+        }
+    } else if let Some(res) = args.res.as_deref()
         && let Some((larp_res, implied_scale)) = map_resolution_preset(res)?
     {
         if !has_non_empty(base_env, "LARP_RESOLUTION")
             && !has_non_empty(&explicit_set, "LARP_RESOLUTION")
         {
-            translated.insert("LARP_RESOLUTION".to_owned(), larp_res.to_owned());
+            // A preset named by its height says nothing of the width: on an ultrawide display
+            // of that height the 16:9 size would be stretched over it, so the display's is taken.
+            let wide = (!is_explicit_size(res))
+                .then(query_display)
+                .flatten()
+                .and_then(|display| widen_to_display(larp_res, display));
+            if let Some(wide) = wide {
+                display_res_note = Some(format!(
+                    "Display {wide} is an ultrawide of this height: --res {} planned as {wide} (pass --res {larp_res} for 16:9)",
+                    res.trim()
+                ));
+            }
+            translated.insert(
+                "LARP_RESOLUTION".to_owned(),
+                wide.unwrap_or(larp_res).to_owned(),
+            );
         }
         if let Some(scale) = implied_scale
             && args.dlss.is_none()
@@ -535,29 +645,53 @@ where
         }
     }
 
-    if let Some(fg) = args.framegen.as_deref() {
-        let mapped = map_framegen_multiplier(fg)?;
-        if !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+    let wants_xess_fg = match args.fg_type.as_deref() {
+        Some(fg_type) => map_fg_backend(fg_type)? == Some("xess"),
+        None => false,
+    };
+
+    if wants_xess_fg {
+        let xess_mult = match args.framegen.as_deref() {
+            Some(fg) => match map_framegen_multiplier(fg)? {
+                "off" => None,
+                "2x" => Some("2"),
+                "3x" => Some("3"),
+                "4x" => Some("4"),
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(mult) = xess_mult
+            && !has_non_empty(base_env, "LARP_XESS_FG")
+            && !has_non_empty(&explicit_set, "LARP_XESS_FG")
+        {
+            translated.insert("LARP_XESS_FG".to_owned(), mult.to_owned());
+        }
+    } else {
+        if let Some(fg) = args.framegen.as_deref() {
+            let mapped = map_framegen_multiplier(fg)?;
+            if !has_non_empty(base_env, "LARP_FRAME_GENERATION")
+                && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
+            {
+                translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
+            }
+        } else if args.framegen_ready
+            && !has_non_empty(base_env, "LARP_FRAME_GENERATION")
             && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
         {
-            translated.insert("LARP_FRAME_GENERATION".to_owned(), mapped.to_owned());
+            // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
+            translated
+                .entry("LARP_FRAME_GENERATION".to_owned())
+                .or_insert_with(|| "off".to_owned());
         }
-    } else if args.framegen_ready
-        && !has_non_empty(base_env, "LARP_FRAME_GENERATION")
-        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATION")
-    {
-        // Keep hooks prepared; if upscaler wasn't forced off, leave generation ready at off unless set.
-        translated
-            .entry("LARP_FRAME_GENERATION".to_owned())
-            .or_insert_with(|| "off".to_owned());
-    }
 
-    if let Some(fg_type) = args.fg_type.as_deref()
-        && let Some(mapped) = map_fg_backend(fg_type)?
-        && !has_non_empty(base_env, "LARP_FRAME_GENERATOR")
-        && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATOR")
-    {
-        translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
+        if let Some(fg_type) = args.fg_type.as_deref()
+            && let Some(mapped) = map_fg_backend(fg_type)?
+            && !has_non_empty(base_env, "LARP_FRAME_GENERATOR")
+            && !has_non_empty(&explicit_set, "LARP_FRAME_GENERATOR")
+        {
+            translated.insert("LARP_FRAME_GENERATOR".to_owned(), mapped.to_owned());
+        }
     }
 
     if let Some(fps) = args.fps {
@@ -582,6 +716,15 @@ where
     let mut updates = translated;
     for (k, v) in explicit_set {
         updates.insert(k, v);
+    }
+
+    // Enable Launcher <-> F10 two-way settings sync by default for `MiniXS play`
+    // unless the caller explicitly sets `LARP_LAUNCHER_SYNC` (e.g. `=0` for
+    // locked CLI/benchmark runs).
+    if !has_non_empty(base_env, "LARP_LAUNCHER_SYNC")
+        && !has_non_empty(&updates, "LARP_LAUNCHER_SYNC")
+    {
+        updates.insert("LARP_LAUNCHER_SYNC".to_owned(), "1".to_owned());
     }
 
     // Resolve stream-budget: explicit `--stream-budget` or `LARP_STREAM_BUDGET`
@@ -614,19 +757,38 @@ where
         .map(str::to_owned);
     let res_pixels = resolved_res.as_deref().and_then(parse_resolution_pixels);
 
+    let adapter_spec = updates
+        .get("LARP_ADAPTER")
+        .or_else(|| base_env.get("LARP_ADAPTER"))
+        .cloned();
+    // An explicit budget is kept as given; the card is asked only to say when it is above
+    // the automatic estimate for it (`auto_stream_budget_for_vram_rt_res`).
+    let over_tier_note = |mb: u64, query_vram: F| {
+        let (adapter_name, vram_bytes) = query_vram(adapter_spec.as_deref())?;
+        let est_mb = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels)?;
+        (mb > est_mb).then(|| {
+            let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
+            let rt_label = if hw_rt_enabled { "RT on" } else { "RT off" };
+            format!(
+                "play: explicit stream budget {mb} MB is above the auto estimate ~{est_mb} MB for '{adapter_name}' ({vram_gib:.2} GiB VRAM, {rt_label}): the card's memory may run full; leave the budget unset for the automatic one"
+            )
+        })
+    };
+
     let (stream_budget, auto_stream_budget, vram_preset_note) = if let Some(mb) = args.stream_budget {
         let resolved = (mb > 0).then_some(mb);
         if resolved.is_none() {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
+            (resolved, false, None)
         } else {
             updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
+            (resolved, false, over_tier_note(mb, query_vram))
         }
-        (resolved, false, None)
     } else if let Some(raw) = explicit_env_budget {
         match parse_explicit_stream_budget(raw, "LARP_STREAM_BUDGET")? {
             ExplicitStreamBudget::Mb(mb) => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), mb.to_string());
-                (Some(mb), false, None)
+                (Some(mb), false, over_tier_note(mb, query_vram))
             }
             ExplicitStreamBudget::Uncapped => {
                 updates.insert("LARP_STREAM_BUDGET".to_owned(), "0".to_owned());
@@ -634,11 +796,7 @@ where
             }
         }
     } else {
-        let adapter_spec = updates
-            .get("LARP_ADAPTER")
-            .or_else(|| base_env.get("LARP_ADAPTER"))
-            .map(String::as_str);
-        match query_vram(adapter_spec) {
+        match query_vram(adapter_spec.as_deref()) {
             Some((adapter_name, vram_bytes)) => {
                 let est_mb = auto_stream_budget_for_vram_rt_res(vram_bytes, hw_rt_enabled, res_pixels);
                 let vram_gib = vram_bytes as f64 / ((1u64 << 30) as f64);
@@ -691,6 +849,7 @@ where
         auto_stream_budget,
         card_budget: args.card_budget,
         vram_preset_note,
+        display_res_note,
         updates,
         keys_file,
         live_file,
@@ -719,6 +878,7 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         ("VICTORY_FSR_VERSION", "LARP_FSR_VERSION"),
         ("VICTORY_MFG_UNLOCKER_DLL", "LARP_MFG_UNLOCKER_DLL"),
         ("VICTORY_STREAM_BUDGET", "LARP_STREAM_BUDGET"),
+        ("VICTORY_DSTORAGE_WORKERS", "LARP_DSTORAGE_WORKERS"),
         ("VICTORY_AUDIO_OFFLOAD", "LARP_AUDIO_OFFLOAD"),
         ("VICTORY_APU_ASYNC", "LARP_APU_ASYNC"),
         ("VICTORY_APU_THREADS", "LARP_APU_THREADS"),
@@ -806,6 +966,8 @@ pub fn translate_victory_vars(env: &BTreeMap<String, String>) -> BTreeMap<String
         let normalized = match mode.to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" | "borderless" | "borderless-fullscreen"
             | "borderless_fullscreen" => Some("borderless"),
+            "borderless-windowed" | "borderless_windowed" | "windowed-borderless"
+            | "windowed_borderless" => Some("borderless-windowed"),
             "fullscreen" | "exclusive" => Some("fullscreen"),
             "0" | "false" | "no" | "off" | "windowed" => Some("windowed"),
             _ => None,
@@ -857,16 +1019,65 @@ fn map_resolution_preset(preset: &str) -> Result<Option<(&'static str, Option<&'
     let mapped = match lower.as_str() {
         "4k" | "2160p" | "3840x2160" => ("3840x2160", None),
         "3440x1440" | "ultrawide" => ("3440x1440", None),
+        "7680x2160" => ("7680x2160", None),
+        "5120x2160" => ("5120x2160", None),
+        "5120x1440" => ("5120x1440", None),
+        "3840x1600" => ("3840x1600", None),
+        "2560x1080" => ("2560x1080", None),
         "1440p" | "1440" | "2560x1440" => ("2560x1440", None),
         "1080to1440" => ("2560x1440", Some("0.75")),
         "1080p" | "1080" | "1920x1080" => ("1920x1080", None),
         "936p" | "936" | "900p" | "900" | "1664x936" => ("1664x936", None),
         "720p" | "720" | "1280x720" => ("1280x720", None),
         _ => bail!(
-            "unsupported --res '{preset}': expected 4k, 1440p, 1080to1440, 1080p, 900p, 720p, or supported WxH"
+            "unsupported --res '{preset}': expected native, 4k, 1440p, 1080to1440, 1080p, 900p, 720p, or supported WxH"
         ),
     };
     Ok(Some(mapped))
+}
+
+/// Whether `--res` asks for the primary display's own size.
+fn is_native_preset(res: &str) -> bool {
+    matches!(res.trim().to_ascii_lowercase().as_str(), "native" | "desktop")
+}
+
+/// The title's output of exactly the display's size (`larp_game::settings`, `resolution`):
+/// 16:9, 16:10 and ultrawide ones.
+fn title_output_for((width, height): (u32, u32)) -> Option<&'static str> {
+    let text = format!("{width}x{height}");
+    larp_game::settings::SETTINGS
+        .iter()
+        .find(|s| matches!(s.target, larp_game::settings::Target::OutputSize { .. }))?
+        .choices
+        .iter()
+        .find(|c| c.text == text)
+        .map(|c| c.text)
+}
+
+/// Whether `--res` was given as a `WxH` size and not as a named preset.
+fn is_explicit_size(res: &str) -> bool {
+    parse_resolution_pixels(res).is_some()
+}
+
+/// The ultrawide size to plan in place of a named preset's `larp_res`: the display's own, when
+/// it has the preset's height, is wider, and is one of the title's ultrawide outputs
+/// (`larp_game::settings`, `resolution`).
+fn widen_to_display(larp_res: &str, (display_w, display_h): (u32, u32)) -> Option<&'static str> {
+    const WIDE: &[(u32, u32, &str)] = &[
+        (7680, 2160, "7680x2160"),
+        (5120, 2160, "5120x2160"),
+        (5120, 1440, "5120x1440"),
+        (3440, 1440, "3440x1440"),
+        (2560, 1080, "2560x1080"),
+    ];
+    let (w, h) = larp_res.split_once('x')?;
+    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+    if h != display_h || display_w <= w {
+        return None;
+    }
+    WIDE.iter()
+        .find(|&&(ww, wh, _)| (ww, wh) == (display_w, display_h))
+        .map(|&(_, _, text)| text)
 }
 
 fn map_dlss_mode(mode: &str) -> Result<(&'static str, Option<&'static str>)> {
@@ -901,9 +1112,10 @@ fn map_fg_backend(raw: &str) -> Result<Option<&'static str>> {
         "auto" => Ok(None),
         "dlss" => Ok(Some("dlss")),
         "fsr" => Ok(Some("fsr")),
+        "xess" | "xefg" | "xe_ss" => Ok(Some("xess")),
         "mvfg" => Ok(Some("mvfg")),
         "ditto" | "dittosr" => Ok(Some("ditto")),
-        _ => bail!("unsupported --fg-type '{raw}': expected auto, dlss, fsr, mvfg, or ditto"),
+        _ => bail!("unsupported --fg-type '{raw}': expected auto, dlss, fsr, xess, mvfg, or ditto"),
     }
 }
 
@@ -930,12 +1142,98 @@ fn resolve_log_dir(updates: &BTreeMap<String, String>, base: &BTreeMap<String, S
     PathBuf::from("logs")
 }
 
-/// Formats `minivi-play-YYYYMMDD-HHMMSS.log`.
+/// Formats `minixs-play-YYYYMMDD-HHMMSS.log`.
 pub fn format_play_log_filename(ts: LocalTimestamp) -> String {
     format!(
-        "minivi-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
+        "minixs-play-{:04}{:02}{:02}-{:02}{:02}{:02}.log",
         ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
     )
+}
+
+fn format_play_log_filename_suffix(ts: LocalTimestamp, suffix: &str) -> String {
+    format!(
+        "minixs-play-{:04}{:02}{:02}-{:02}{:02}{:02}-{suffix}.log",
+        ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second
+    )
+}
+
+/// Opens a unique session log file in `log_dir`, retrying with numeric/PID
+/// suffixes on `AlreadyExists` (`os error 183`) so rapid double-clicks or
+/// same-second restarts never fail with exit code 1.
+fn open_unique_play_log_with(
+    log_dir: &Path,
+    ts: LocalTimestamp,
+    mut open_fn: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    let first = log_dir.join(format_play_log_filename(ts));
+    match open_fn(&first) {
+        Ok(()) => return Ok(first),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    for n in 2..=32u32 {
+        let candidate = log_dir.join(format_play_log_filename_suffix(ts, &n.to_string()));
+        match open_fn(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let pid_fallback = log_dir.join(format_play_log_filename_suffix(
+        ts,
+        &format!("pid{}", std::process::id()),
+    ));
+    open_fn(&pid_fallback)?;
+    Ok(pid_fallback)
+}
+
+/// Returns the first component of `dir` (checking `dir` and its ancestors)
+/// that already exists on disk as a regular file instead of a directory.
+fn blocking_file_in_path(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|p| !p.as_os_str().is_empty() && p.is_file())
+        .map(Path::to_path_buf)
+}
+
+fn open_unique_play_log(log_dir: &Path, ts: LocalTimestamp) -> std::io::Result<PathBuf> {
+    if let Err(err) = std::fs::create_dir_all(log_dir) {
+        if let Some(blocker) = blocking_file_in_path(log_dir) {
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot create log folder {} because {} exists as a file (rename or delete that file): {err}",
+                    log_dir.display(),
+                    blocker.display()
+                ),
+            ));
+        }
+        return Err(err);
+    }
+    open_unique_play_log_with(log_dir, ts, larp_core::logging::open_log_file)
+}
+
+/// Opens a unique session log in `primary_dir`, falling back to `fallback_dir`
+/// (e.g. `%TEMP%\minixs-logs`) when `primary_dir` cannot be created or written
+/// (for instance `os error 183` when a stray file or broken symlink blocks
+/// `%LOCALAPPDATA%\victory\logs`).
+fn open_play_log_with_fallback(
+    primary_dir: &Path,
+    fallback_dir: &Path,
+    ts: LocalTimestamp,
+) -> std::io::Result<(PathBuf, Option<String>)> {
+    match open_unique_play_log(primary_dir, ts) {
+        Ok(path) => Ok((path, None)),
+        Err(primary_err) if fallback_dir != primary_dir => {
+            let path = open_unique_play_log(fallback_dir, ts)?;
+            let note = format!(
+                "play: warning: could not open session log in {} ({primary_err}); using fallback {}",
+                primary_dir.display(),
+                path.display()
+            );
+            Ok((path, Some(note)))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1172,6 +1470,242 @@ mod tests {
         args
     }
 
+    fn plan_on_display(res: &str, display: Option<(u32, u32)>) -> PlayPlan {
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", res]).cmd;
+        build_play_plan_with_probes(&args, &BTreeMap::new(), |_| None, || display).expect("plan")
+    }
+
+    fn planned_res(res: &str, display: Option<(u32, u32)>) -> Option<String> {
+        plan_on_display(res, display)
+            .updates
+            .get("LARP_RESOLUTION")
+            .cloned()
+    }
+
+    #[test]
+    fn named_res_preset_widens_to_an_ultrawide_display_of_the_same_height() {
+        // 32:9 and 21:9 at 1440 lines (issue #489: `--res 1440p` left 5120x1440 at 2560x1440, stretched).
+        assert_eq!(
+            planned_res("1440p", Some((5120, 1440))).as_deref(),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            planned_res("1440", Some((3440, 1440))).as_deref(),
+            Some("3440x1440")
+        );
+        assert_eq!(
+            planned_res("ultrawide", Some((5120, 1440))).as_deref(),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((2560, 1080))).as_deref(),
+            Some("2560x1080")
+        );
+        assert_eq!(
+            planned_res("4k", Some((5120, 2160))).as_deref(),
+            Some("5120x2160")
+        );
+        assert_eq!(
+            planned_res("2160p", Some((7680, 2160))).as_deref(),
+            Some("7680x2160")
+        );
+
+        // The preset's implied render scale stays with the widened output.
+        let plan = plan_on_display("1080to1440", Some((5120, 1440)));
+        assert_eq!(
+            plan.updates.get("LARP_RESOLUTION").map(String::as_str),
+            Some("5120x1440")
+        );
+        assert_eq!(
+            plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str),
+            Some("0.75")
+        );
+        assert!(
+            plan.display_res_note
+                .as_deref()
+                .is_some_and(|n| n.contains("5120x1440") && n.contains("--res 2560x1440"))
+        );
+    }
+
+    #[test]
+    fn res_preset_stays_as_named_when_the_display_does_not_call_for_widening() {
+        // No display known, a 16:9 one, another height, or a wide size the title has no mode for.
+        assert_eq!(planned_res("1440p", None).as_deref(), Some("2560x1440"));
+        assert_eq!(
+            planned_res("1440p", Some((2560, 1440))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("1440p", Some((3840, 2160))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((5120, 1440))).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            planned_res("1080p", Some((3840, 1080))).as_deref(),
+            Some("1920x1080")
+        );
+        assert_eq!(
+            planned_res("720p", Some((5120, 1440))).as_deref(),
+            Some("1280x720")
+        );
+        assert!(
+            plan_on_display("1440p", Some((2560, 1440)))
+                .display_res_note
+                .is_none()
+        );
+
+        // An explicit WxH is taken as written, on any display.
+        assert_eq!(
+            planned_res("2560x1440", Some((5120, 1440))).as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            planned_res("3440x1440", Some((5120, 1440))).as_deref(),
+            Some("3440x1440")
+        );
+        assert_eq!(
+            planned_res("3840x2160", Some((5120, 2160))).as_deref(),
+            Some("3840x2160")
+        );
+        assert!(
+            plan_on_display("2560x1440", Some((5120, 1440)))
+                .display_res_note
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn widened_res_preset_keeps_explicit_resolution_and_uses_its_pixels_for_the_auto_budget() {
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "1440p"]).cmd;
+        let mut base = BTreeMap::new();
+        base.insert("LARP_RESOLUTION".to_owned(), "1920x1080".to_owned());
+        let plan = build_play_plan_with_probes(&args, &base, |_| None, || Some((5120, 1440)))
+            .expect("plan");
+        assert!(!plan.updates.contains_key("LARP_RESOLUTION"));
+        assert!(plan.display_res_note.is_none());
+
+        // The automatic budget is the one `LARP_RESOLUTION=5120x1440` gets, not the 16:9 preset's.
+        let vram_8gb = |_: Option<&str>| Some(("Test 8GB".to_owned(), 8u64 << 30));
+        let wide =
+            build_play_plan_with_probes(&args, &BTreeMap::new(), vram_8gb, || Some((5120, 1440)))
+                .expect("plan");
+        let TestCmd::Play(set_args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--set",
+            "LARP_RESOLUTION=5120x1440",
+        ])
+        .cmd;
+        let set = build_play_plan_with_probes(&set_args, &BTreeMap::new(), vram_8gb, || None)
+            .expect("plan");
+        assert!(wide.auto_stream_budget);
+        assert_eq!(wide.stream_budget, set.stream_budget);
+        assert_eq!(
+            wide.stream_budget,
+            auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(5120 * 1440))
+        );
+    }
+
+    #[test]
+    fn res_native_plans_the_display_size_when_the_title_has_that_output() {
+        // Ultrawide, 16:10 and 16:9 displays, by either name.
+        assert_eq!(planned_res("native", Some((3440, 1440))).as_deref(), Some("3440x1440"));
+        assert_eq!(planned_res("Desktop", Some((5120, 1440))).as_deref(), Some("5120x1440"));
+        assert_eq!(planned_res("native", Some((2560, 1600))).as_deref(), Some("2560x1600"));
+        assert_eq!(planned_res("native", Some((1920, 1080))).as_deref(), Some("1920x1080"));
+        assert!(
+            plan_on_display("native", Some((3440, 1440)))
+                .display_res_note
+                .as_deref()
+                .is_some_and(|n| n.contains("3440x1440"))
+        );
+
+        // Every size the title lists is planned as itself.
+        let outputs = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, larp_game::settings::Target::OutputSize { .. }))
+            .expect("the resolution setting");
+        assert!(outputs.choices.len() >= 10);
+        for c in outputs.choices {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            assert_eq!(planned_res("native", Some((w, h))).as_deref(), Some(c.text));
+        }
+    }
+
+    #[test]
+    fn res_native_leaves_the_resolution_unset_when_it_cannot_take_the_display_size() {
+        // A size the title has no output for, and no display known: as with no `--res`.
+        for display in [Some((3840, 1080)), Some((1366, 768)), None] {
+            let plan = plan_on_display("native", display);
+            assert!(!plan.updates.contains_key("LARP_RESOLUTION"), "{display:?}");
+            assert!(
+                plan.display_res_note.as_deref().is_some_and(|n| n.contains("title's default")),
+                "{display:?}"
+            );
+        }
+        assert!(
+            plan_on_display("native", Some((3840, 1080)))
+                .display_res_note
+                .is_some_and(|n| n.contains("3840x1080"))
+        );
+
+        // An explicit `LARP_RESOLUTION` still wins, without a word.
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "native"]).cmd;
+        let mut base = BTreeMap::new();
+        base.insert("LARP_RESOLUTION".to_owned(), "1920x1080".to_owned());
+        let plan = build_play_plan_with_probes(&args, &base, |_| None, || Some((3440, 1440)))
+            .expect("plan");
+        assert!(!plan.updates.contains_key("LARP_RESOLUTION"));
+        assert!(plan.display_res_note.is_none());
+    }
+
+    #[test]
+    fn res_accepts_every_ultrawide_size_the_title_lists() {
+        for size in [
+            "2560x1080",
+            "3440x1440",
+            "3840x1600",
+            "5120x1440",
+            "5120x2160",
+            "7680x2160",
+        ] {
+            assert_eq!(planned_res(size, None).as_deref(), Some(size));
+        }
+        let TestCmd::Play(args) =
+            TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "1234x567"]).cmd;
+        assert!(build_play_plan_with_probes(&args, &BTreeMap::new(), |_| None, || None).is_err());
+    }
+
+    #[test]
+    fn victory_dstorage_workers_reaches_the_worker_count_unless_larp_names_one() {
+        // v2026.12 launchers set `VICTORY_DSTORAGE_WORKERS`; it was dropped without a word (#442).
+        let mut env = BTreeMap::new();
+        env.insert("VICTORY_DSTORAGE_WORKERS".to_owned(), " 6 ".to_owned());
+        let out = translate_victory_vars(&env);
+        assert_eq!(out.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("6"));
+
+        env.insert("LARP_DSTORAGE_WORKERS".to_owned(), "3".to_owned());
+        assert!(!translate_victory_vars(&env).contains_key("LARP_DSTORAGE_WORKERS"));
+
+        let TestCmd::Play(args) = TestCli::parse_from([
+            "MiniXS",
+            "play",
+            "title.exe",
+            "--set",
+            "VICTORY_DSTORAGE_WORKERS=4",
+        ])
+        .cmd;
+        let plan = build_play_plan_with_vram(&args, &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(plan.updates.get("LARP_DSTORAGE_WORKERS").map(String::as_str), Some("4"));
+    }
+
     #[test]
     fn parses_all_minivi_launcher_and_bench_flags() {
         let parsed = TestCli::try_parse_from([
@@ -1279,7 +1813,8 @@ mod tests {
         ])
         .cmd;
         let base = BTreeMap::new();
-        let plan = build_play_plan(&args, &base).expect("plan");
+        let plan =
+            build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram).expect("plan");
         assert_eq!(plan.console, Some(Console::SeriesS));
         assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
         assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
@@ -1339,7 +1874,7 @@ mod tests {
             minute: 45,
             second: 7,
         });
-        assert_eq!(name, "minivi-play-20261205-234507.log");
+        assert_eq!(name, "minixs-play-20261205-234507.log");
     }
 
     #[test]
@@ -1363,6 +1898,26 @@ mod tests {
             Some("ditto"),
             "--fg-type dittosr must match Target::FrameGenerator choice 'ditto'"
         );
+    }
+
+    #[test]
+    fn xess_fg_backend_maps_to_larp_xess_fg_without_conflicting_generator() {
+        for alias in ["xess", "xefg", "xe_ss"] {
+            let mut args = base_args();
+            args.fg_type = Some(alias.to_owned());
+            args.framegen = Some("2".to_owned());
+            let plan = build_play_plan(&args, &BTreeMap::new()).expect("xess plan");
+            assert_eq!(plan.updates.get("LARP_XESS_FG").map(String::as_str), Some("2"));
+            assert!(!plan.updates.contains_key("LARP_FRAME_GENERATION"));
+            assert!(!plan.updates.contains_key("LARP_FRAME_GENERATOR"));
+        }
+
+        let mut off = base_args();
+        off.fg_type = Some("xess".to_owned());
+        off.framegen = Some("off".to_owned());
+        let off_plan = build_play_plan(&off, &BTreeMap::new()).expect("xess off plan");
+        assert!(!off_plan.updates.contains_key("LARP_XESS_FG"));
+        assert!(!off_plan.updates.contains_key("LARP_FRAME_GENERATION"));
     }
 
     #[test]
@@ -1394,7 +1949,8 @@ mod tests {
         base.insert("LARP_FRAME_RATE".into(), String::new());
         base.insert("LARP_PRELOAD".into(), String::new());
 
-        let plan = build_play_plan(&args, &base).expect("plan with empty base env");
+        let plan = build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram)
+            .expect("plan with empty base env");
         assert_eq!(plan.updates.get("LARP_RESOLUTION").map(String::as_str), Some("2560x1440"));
         assert_eq!(plan.updates.get("LARP_UPSCALER").map(String::as_str), Some("dlss"));
         assert_eq!(plan.updates.get("LARP_UPSCALER_SCALE").map(String::as_str), Some("0.6667"));
@@ -1405,7 +1961,8 @@ mod tests {
 
         // Non-empty explicit LARP_RESOLUTION in base_env must still take precedence over --res.
         base.insert("LARP_RESOLUTION".into(), "1920x1080".into());
-        let plan_override = build_play_plan(&args, &base).expect("plan with non-empty override");
+        let plan_override = build_play_plan_with_vram(&args, &base, query_adapter_dedicated_vram)
+            .expect("plan with non-empty override");
         assert!(!plan_override.updates.contains_key("LARP_RESOLUTION"));
 
         // Empty LARP_INPUT_SCRIPT="" in base_env must not suppress VICTORY_KEYS_FILE conversion.
@@ -1490,26 +2047,48 @@ mod tests {
 
     #[test]
     fn explicit_stream_budget_cli_and_env_override_vram_auto_preset() {
-        // Explicit `--stream-budget` wins over a 6 GB GPU and skips VRAM probing.
+        let vram_6gb = |_: Option<&str>| Some(("RTX 2060 6GB".to_owned(), 6u64 << 30));
+        // What the automatic budget would be, as text for the note (RT on, as with no `LARP_HW_RT`).
+        let preset = |vram: u64, pixels: Option<u64>| auto_stream_budget_for_vram_rt_res(vram, true, pixels);
+        let preset_6gb = preset(6u64 << 30, None).expect("6 GB has an automatic budget");
+        let above = preset_6gb + 1000;
+
+        // Explicit `--stream-budget` wins over a 6 GB GPU's preset, with a note that it is above it.
         let mut cli_args = base_args();
-        cli_args.stream_budget = Some(3200);
-        let plan_cli = build_play_plan_with_vram(&cli_args, &BTreeMap::new(), |_| {
-            panic!("query_vram must not suppress explicit --stream-budget");
-        })
-        .expect("cli override plan");
-        assert_eq!(plan_cli.stream_budget, Some(3200));
+        cli_args.stream_budget = Some(above);
+        let plan_cli = build_play_plan_with_vram(&cli_args, &BTreeMap::new(), vram_6gb).expect("cli override plan");
+        assert_eq!(plan_cli.stream_budget, Some(above));
+        assert_eq!(plan_cli.updates.get("LARP_STREAM_BUDGET"), Some(&above.to_string()));
         assert!(!plan_cli.auto_stream_budget);
-        assert!(plan_cli.vram_preset_note.is_none());
+        assert!(plan_cli.vram_preset_note.as_deref().is_some_and(|n| {
+            n.contains(&above.to_string()) && n.contains(&preset_6gb.to_string()) && n.contains("RTX 2060 6GB")
+        }));
 
         // Explicit `LARP_STREAM_BUDGET` wins over auto-preset.
         let mut env = BTreeMap::new();
-        env.insert("LARP_STREAM_BUDGET".to_owned(), "2200".to_owned());
-        let plan_env = build_play_plan_with_vram(&base_args(), &env, |_| {
-            panic!("query_vram must not override LARP_STREAM_BUDGET");
-        })
-        .expect("env override plan");
-        assert_eq!(plan_env.stream_budget, Some(2200));
+        env.insert("LARP_STREAM_BUDGET".to_owned(), above.to_string());
+        let plan_env = build_play_plan_with_vram(&base_args(), &env, vram_6gb).expect("env override plan");
+        assert_eq!(plan_env.stream_budget, Some(above));
         assert!(!plan_env.auto_stream_budget);
+        assert!(plan_env.vram_preset_note.as_deref().is_some_and(|n| n.contains(&preset_6gb.to_string())));
+
+        // At or under the preset, or with no card found: the budget is kept and there is no note.
+        for (mb, vram) in [(preset_6gb, Some(6u64 << 30)), (preset_6gb - 1, Some(6u64 << 30)), (above, None)] {
+            let mut args = base_args();
+            args.stream_budget = Some(mb);
+            let plan = build_play_plan_with_vram(&args, &BTreeMap::new(), |_| vram.map(|v| ("Card".to_owned(), v)))
+                .expect("explicit plan");
+            assert_eq!(plan.stream_budget, Some(mb));
+            assert!(plan.vram_preset_note.is_none(), "{mb} MiB on {vram:?}");
+        }
+
+        // The preset compared against follows the output size: the note names the 4K one.
+        let preset_6gb_4k = preset(6u64 << 30, Some(3840 * 2160)).expect("6 GB at 4K has an automatic budget");
+        let mut args_4k = base_args();
+        args_4k.res = Some("4k".to_owned());
+        args_4k.stream_budget = Some(preset_6gb_4k + 1);
+        let plan_4k = build_play_plan_with_vram(&args_4k, &BTreeMap::new(), vram_6gb).expect("4K explicit plan");
+        assert!(plan_4k.vram_preset_note.as_deref().is_some_and(|n| n.contains(&preset_6gb_4k.to_string())));
 
         // Explicit `LARP_STREAM_BUDGET=0` / `off` / `title` uncaps even on a 6 GB GPU.
         for val in ["off", "title", " Title "] {
@@ -1658,8 +2237,8 @@ mod tests {
         // Exact check on 12 GB startup estimate (`12 GiB * 85% = 10444.8 MiB`) @ 4K RT on vs off:
         let est_12_4k_on = auto_stream_budget_for_vram_rt_res(12u64 << 30, true, px_4k).unwrap();
         let est_12_4k_off = auto_stream_budget_for_vram_rt_res(12u64 << 30, false, px_4k).unwrap();
-        assert_eq!(est_12_4k_on, 3936);
-        assert_eq!(est_12_4k_off, 4251);
+        assert_eq!(est_12_4k_on, 4437);
+        assert_eq!(est_12_4k_off, 4761);
     }
 
     #[test]
@@ -1668,7 +2247,7 @@ mod tests {
         let vram_12gb = |_: Option<&str>| Some(("RTX 3080 Ti 12GB".to_owned(), 12u64 << 30));
         let base = BTreeMap::new();
 
-        // Stock zero-flag 4K play run on 12 GB GPU -> ~3936 MB (RT on) / ~4251 MB (RT off) startup estimate
+        // Stock zero-flag 4K play run on 12 GB GPU -> ~4437 MB (RT on) / ~4761 MB (RT off) startup estimate
         let TestCmd::Play(args_12gb_4k) =
             TestCli::parse_from(["MiniXS", "play", "title.exe", "--res", "4k", "--dlss", "quality"])
                 .cmd;
@@ -1713,7 +2292,11 @@ mod tests {
             auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(2560 * 1440))
         );
         assert!(plan_1440.auto_stream_budget);
+        // 4K RT-On on an 8 GB startup estimate resolves cleanly via the continuous formula
+        // (1930 MiB startup, refining to ~2087 MiB on live DXGI) so it stays above the
+        // 1800 MiB starvation floor without spilling over an 8 GB DXGI budget.
         assert!(plan_1440.stream_budget > plan_4k.stream_budget);
+        assert_eq!(plan_4k.stream_budget, Some(1930));
 
         let TestCmd::Play(args_uw) = TestCli::parse_from([
             "MiniXS",
@@ -1741,12 +2324,12 @@ mod tests {
             "2500",
         ])
         .cmd;
-        let plan_explicit = build_play_plan_with_vram(&args_explicit, &base, |_| {
-            panic!("explicit --stream-budget must skip VRAM probe")
-        })
-        .expect("explicit plan");
+        // The card is asked only for a note, should 2500 be above its 4K preset.
+        let plan_explicit = build_play_plan_with_vram(&args_explicit, &base, vram_8gb).expect("explicit plan");
         assert_eq!(plan_explicit.stream_budget, Some(2500));
         assert!(!plan_explicit.auto_stream_budget);
+        let preset_8gb_4k = auto_stream_budget_for_vram_rt_res(8u64 << 30, true, Some(3840 * 2160));
+        assert_eq!(plan_explicit.vram_preset_note.is_some(), preset_8gb_4k.is_some_and(|p| 2500 > p));
 
         // Explicit --stream-budget title / LARP_STREAM_BUDGET=0 on 4K -> uncapped (auto=false)
         let TestCmd::Play(args_title) = TestCli::parse_from([
@@ -1793,5 +2376,119 @@ mod tests {
         );
 
         assert_eq!(pick_preferred_adapter_vram(&[]), None);
+    }
+
+    #[test]
+    fn unique_play_log_retries_with_suffix_on_already_exists() {
+        let ts = LocalTimestamp {
+            year: 2026,
+            month: 12,
+            day: 9,
+            hour: 16,
+            minute: 27,
+            second: 3,
+        };
+        let mut attempts = Vec::new();
+        let chosen = open_unique_play_log_with(Path::new("logs"), ts, |p| {
+            attempts.push(p.file_name().unwrap().to_string_lossy().into_owned());
+            if attempts.len() < 3 {
+                Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            attempts,
+            [
+                "minixs-play-20261209-162703.log",
+                "minixs-play-20261209-162703-2.log",
+                "minixs-play-20261209-162703-3.log",
+            ]
+        );
+        assert_eq!(chosen, Path::new("logs").join("minixs-play-20261209-162703-3.log"));
+    }
+
+    #[test]
+    fn unique_play_log_real_filesystem_does_not_clobber_and_rejects_file_dir() {
+        let ts = LocalTimestamp {
+            year: 2026,
+            month: 12,
+            day: 9,
+            hour: 16,
+            minute: 27,
+            second: 4,
+        };
+        let base = std::env::temp_dir().join(format!(
+            "minixs-play-log-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let first_path = base.join(format_play_log_filename(ts));
+        std::fs::write(&first_path, "existing-session-log\n").unwrap();
+
+        let second = open_unique_play_log(&base, ts).unwrap();
+        assert_eq!(second, base.join("minixs-play-20261209-162704-2.log"));
+        assert_eq!(std::fs::read_to_string(&first_path).unwrap(), "existing-session-log\n");
+
+        let third = open_unique_play_log(&base, ts).unwrap();
+        assert_eq!(third, base.join("minixs-play-20261209-162704-3.log"));
+        assert!(second.exists() && third.exists());
+
+        // If `log_dir` or an ancestor is a regular file, `create_dir_all` must fail
+        // immediately with a clear diagnostic naming the blocking file, while
+        // `open_play_log_with_fallback` recovers cleanly into the fallback dir.
+        let file_as_dir = base.join("not-a-dir");
+        std::fs::write(&file_as_dir, "blocker").unwrap();
+        let err = open_unique_play_log(&file_as_dir, ts).unwrap_err();
+        assert!(err.to_string().contains("exists as a file"), "unexpected err: {err}");
+        let nested_under_file = file_as_dir.join("logs");
+        let nested_err = open_unique_play_log(&nested_under_file, ts).unwrap_err();
+        assert!(
+            nested_err.to_string().contains(&file_as_dir.display().to_string()),
+            "missing blocking ancestor path in err: {nested_err}"
+        );
+
+        let fallback_dir = base.join("fallback-logs");
+        let (recovered, note) = open_play_log_with_fallback(&file_as_dir, &fallback_dir, ts).unwrap();
+        assert!(recovered.starts_with(&fallback_dir));
+        assert!(recovered.exists());
+        assert!(note.as_deref().is_some_and(|n| n.contains("using fallback") && n.contains("exists as a file")));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_stamp_uses_dynamic_version_without_double_v() {
+        let stamp = build_stamp();
+        assert!(stamp.starts_with("MiniXS v"), "unexpected stamp: {stamp}");
+        assert!(!stamp.starts_with("MiniXS vv"), "double v prefix: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_VERSION")), "missing version: {stamp}");
+        assert!(stamp.contains(env!("MINIXS_GIT_SHA")), "missing sha: {stamp}");
+    }
+
+    #[test]
+    fn play_plan_enables_launcher_sync_by_default_and_respects_explicit_opt_out() {
+        let plan = build_play_plan_with_vram(&base_args(), &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("1")
+        );
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert("LARP_LAUNCHER_SYNC".to_owned(), "0".to_owned());
+        let plan_env_off = build_play_plan_with_vram(&base_args(), &env_off, |_| None).expect("plan");
+        assert!(!plan_env_off.updates.contains_key("LARP_LAUNCHER_SYNC"));
+
+        let mut args_off = base_args();
+        args_off.sets = vec!["LARP_LAUNCHER_SYNC=0".to_owned()];
+        let plan_set_off = build_play_plan_with_vram(&args_off, &BTreeMap::new(), |_| None).expect("plan");
+        assert_eq!(
+            plan_set_off.updates.get("LARP_LAUNCHER_SYNC").map(String::as_str),
+            Some("0")
+        );
     }
 }

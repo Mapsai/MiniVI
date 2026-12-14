@@ -220,6 +220,28 @@ pub(crate) fn specular_on() -> bool {
     specular().is_some()
 }
 
+/// What the start-up line says of the stand-ins when ray tracing is off:
+/// which of the two is on, and the switch that turns each off. The diffuse
+/// one (`LARP_AMBIENT`) and the reflections' (`LARP_AMBIENT_SPECULAR`) are
+/// switched apart, and one alone keeps stand-ins being made ([`on`]).
+fn rt_off_note_for(diffuse: bool, specular: bool) -> &'static str {
+    match (diffuse, specular) {
+        (true, true) => "ambient fallback active; LARP_AMBIENT=0 and LARP_AMBIENT_SPECULAR=0 disable it",
+        (true, false) => {
+            "ambient fallback active, LARP_AMBIENT=0 disables; its reflections are off (LARP_AMBIENT_SPECULAR)"
+        }
+        (false, true) => {
+            "ambient fallback off (LARP_AMBIENT) but for reflections, LARP_AMBIENT_SPECULAR=0 disables those"
+        }
+        (false, false) => "ambient fallback off (LARP_AMBIENT, LARP_AMBIENT_SPECULAR)",
+    }
+}
+
+/// [`rt_off_note_for`] with this run's `LARP_AMBIENT` and `LARP_AMBIENT_SPECULAR`.
+pub fn rt_off_note() -> &'static str {
+    rt_off_note_for(set() != Set::Off, specular_on())
+}
+
 /// `LARP_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
 /// title's own lighting put there, not of the stand-in's too.
 ///
@@ -479,6 +501,28 @@ fn chroma_scrub() -> bool {
     *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_CHROMA_SCRUB").ok().as_deref()))
 }
 
+/// Red probe-garbage scrub (default on; `LARP_AMBIENT_RED_SCRUB=0` disables):
+/// drops bare-red probe garbage (`r > 4 * max(g, b)`) in reflections,
+/// transparent/alpha volumes, and outdoor bounce light (night foliage specks),
+/// while keeping warm indoor lamp bounce on solid surfaces intact.
+/// Ported from `Praisser/DarlingLucia` (`e9b5fbc`, `849ec55`, GPL-3.0-or-later).
+fn red_scrub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_chroma_scrub(std::env::var("LARP_AMBIENT_RED_SCRUB").ok().as_deref()))
+}
+
+/// The scrub bitmask read by the ambient compute shaders:
+/// - bit 0 (`1u`): chromatic probe scrub (`LARP_AMBIENT_CHROMA_SCRUB`)
+/// - bit 1 (`2u`): bare-red scrub for reflections & outdoor bounce (`LARP_AMBIENT_RED_SCRUB`)
+/// - bit 2 (`4u`): unconditional bare-red scrub on transparent/alpha bounce (`Role::Alpha`)
+fn scrub_bits(glass: bool) -> u32 {
+    scrub_word(chroma_scrub(), red_scrub(), glass)
+}
+
+fn scrub_word(chroma: bool, red: bool, red_bounce_always: bool) -> u32 {
+    u32::from(chroma) | (u32::from(red) << 1) | (u32::from(red && red_bounce_always) << 2)
+}
+
 const WORDS: usize = 19;
 
 const SOURCE: &str = r#"
@@ -538,13 +582,37 @@ bool is_sky_tinted(float3 c) {
     return c.b > 1.15 * max(c.r, c.g) && dot(c, LUMA) > 1e-5;
 }
 
-// Drops magenta, neon-green, electric blue/violet, and cyan probe-memory
-// spikes controlled by `filter` and `chroma_scrub`.
+// Almost only red: no outdoor night light the title makes is that bare
+// (sodium and tungsten lamps keep their green). Relative only, as night
+// probes are dim and exposure lifts them.
+bool is_bare_red(float3 c) {
+    return c.r > 4.0 * max(c.g, c.b) && c.r > 1e-4;
+}
+
+// In reflections (glass), wherever the red scrub (bit 1) is on.
+bool is_red_garbage(float3 c) {
+    return (chroma_scrub & 2u) != 0 && is_bare_red(c);
+}
+
+// In bounce light: always on transparent/alpha volumes (bit 2), and on solid
+// surfaces only while the frame counts as outdoors (interior stencil inactive
+// or below 60% interior coverage) so warm indoor lamp bounce stays intact.
+bool is_red_bounce_garbage(float3 c) {
+    if (!is_bare_red(c)) return false;
+    if ((chroma_scrub & 4u) != 0) return true;
+    if ((chroma_scrub & 2u) == 0) return false;
+    float4 meta = cells[INT_META_IDX];
+    return meta.w < 0.5 || meta.y < 0.6;
+}
+
+// Drops magenta, neon-green, electric blue/violet, cyan, and bare-red
+// probe-memory spikes controlled by `filter` and `chroma_scrub`.
 float3 scrub_probe_chroma(float3 c) {
     if (filter > 0.5 && c.g < 0.5 * min(c.r, c.b) && max(c.r, c.b) > 0.02) c = 0.0;
     if (filter > 0.5 && c.g > 2.5 * max(c.r, c.b) && c.g > 0.02) c = 0.0;
     if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) c = 0.0;
-    if (filter > 0.5 && chroma_scrub != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) c = 0.0;
+    if (filter > 0.5 && (chroma_scrub & 1u) != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) c = 0.0;
+    if (is_red_bounce_garbage(c)) c = 0.0;
     return c;
 }
 
@@ -563,13 +631,16 @@ float3 scrub_found_estimate(float3 c) {
     if (filter > 1.5 && c.b > 2.5 * c.g && c.b > c.r && c.b > 0.02) {
         c.b = min(c.b, max(max(c.r, c.g) * 2.5, 0.02));
     }
-    if (filter > 0.5 && chroma_scrub != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) {
+    if (filter > 0.5 && (chroma_scrub & 1u) != 0 && c.r < 0.35 * min(c.g, c.b) && max(c.g, c.b) > 0.02) {
         float cap_gb = max(c.r / 0.35, 0.02);
         c.g = min(c.g, cap_gb);
         c.b = min(c.b, cap_gb);
     }
     if (c.b > 2.5 * max(c.r, c.g) && c.b > 0.25) {
         c.b = max(max(c.r, c.g) * 2.5, 0.25);
+    }
+    if (is_red_bounce_garbage(c)) {
+        c.r = max(c.g, c.b) * 4.0;
     }
     return c;
 }
@@ -1185,10 +1256,11 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // so specular reflections never tint surfaces green or purple.
     if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+    if (is_red_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1223,10 +1295,11 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
     if (filter > 0.5 && was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     if (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
+    if ((chroma_scrub & 1u) != 0) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+    if (is_red_garbage(was)) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -1706,7 +1779,7 @@ pub(crate) fn without_depth(list: &HostList, image: D3D12_GPU_DESCRIPTOR_HANDLE,
         *to = v.to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = u32::from(chroma_scrub());
+    words[17] = scrub_bits(false);
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the view heap set; image is already in UAV state
@@ -1901,7 +1974,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         words[15] = floor().to_bits();
     }
     words[16] = filter().to_bits();
-    words[17] = u32::from(chroma_scrub());
+    words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
@@ -2022,6 +2095,27 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn rt_off_note_names_what_is_still_on() {
+        // `LARP_AMBIENT=0` alone leaves the reflections' stand-in: the note must not say all is off (#536).
+        let diffuse_off = rt_off_note_for(parse("0") != Set::Off, parse_specular("").is_some());
+        assert!(diffuse_off.contains("LARP_AMBIENT_SPECULAR=0 disables"), "{diffuse_off}");
+        assert!(!diffuse_off.contains("fallback active"), "{diffuse_off}");
+        let both_off = rt_off_note_for(parse("off") != Set::Off, parse_specular("0").is_some());
+        assert!(both_off.starts_with("ambient fallback off") && !both_off.contains("disable"), "{both_off}");
+        let unset = rt_off_note_for(parse("") != Set::Off, parse_specular("").is_some());
+        assert!(unset.contains("LARP_AMBIENT=0") && unset.contains("LARP_AMBIENT_SPECULAR=0"), "{unset}");
+        let reflections_off = rt_off_note_for(parse("0.8") != Set::Off, parse_specular("off").is_some());
+        assert!(reflections_off.contains("fallback active, LARP_AMBIENT=0 disables"), "{reflections_off}");
+        // A stand-in is made exactly when the note says something is on.
+        for (set, specular) in [("", ""), ("0", ""), ("", "0"), ("0", "0")] {
+            let (diffuse, specular) = (parse(set) != Set::Off, parse_specular(specular).is_some());
+            let made = standin_enabled(parse(set), specular, false);
+            assert_eq!(made, diffuse || specular);
+            assert_eq!(made, rt_off_note_for(diffuse, specular).contains("disable"));
+        }
     }
 
     #[test]
@@ -2492,6 +2586,14 @@ mod tests {
         assert!(parse_bound(Some("1")));
         assert!(!parse_bound(Some("0")));
         assert!(!parse_bound(Some(" 0 ")));
+    }
+
+    #[test]
+    fn red_scrub_word_bits() {
+        assert_eq!(scrub_word(true, false, true), 0b001);
+        assert_eq!(scrub_word(true, true, false), 0b011);
+        assert_eq!(scrub_word(true, true, true), 0b111);
+        assert_eq!(scrub_word(false, true, true), 0b110);
     }
 
     #[test]

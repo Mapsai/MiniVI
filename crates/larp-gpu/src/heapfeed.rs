@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-use crate::host::{CopyClass, CopyUp};
+use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
@@ -192,6 +192,9 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Number of contiguous staging cuts coalesced into this copy (`>= 1`),
+    /// passed to `Staging::taken_n` when drained.
+    pub(crate) pieces: u32,
 }
 
 /// The card buffer and what it is of.
@@ -284,6 +287,23 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
+/// The bytes of the copies queued since they last went to the copy queue.
+static QUEUED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Queued bytes from which an announcement sends them to the copy queue
+/// at once, ahead of the next submission (`crate::host::heap_early`, `larpcity/larp#6200`).
+pub(crate) const EARLY_BYTES: u64 = 512 << 10;
+
+fn early_due(queued: u64) -> bool {
+    queued >= EARLY_BYTES
+}
+
+pub(crate) fn try_early(bytes: u64, send: impl FnOnce()) {
+    if early_due(bytes) {
+        send();
+    }
+}
+
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
@@ -328,7 +348,51 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Returns the merged byte length when two adjacent fed-heap uploads come from
+/// the same staging arena and touch contiguously in both upload offset and
+/// card-buffer destination.
+fn can_coalesce_span(
+    prev_arena: Option<usize>,
+    prev_offset: u64,
+    prev_at: u64,
+    prev_len: u64,
+    prev_pieces: u32,
+    arena: Option<usize>,
+    offset: u64,
+    at: u64,
+    len: u64,
+) -> Option<u64> {
+    if prev_arena.is_none() || prev_arena != arena || prev_pieces == u32::MAX {
+        return None;
+    }
+    if prev_offset.checked_add(prev_len) != Some(offset) || prev_at.checked_add(prev_len) != Some(at) {
+        return None;
+    }
+    prev_len.checked_add(len)
+}
+
 impl Feed {
+    /// Appends a queued copy, coalescing it with the previous queued copy when
+    /// both come from the same staging arena and touch contiguously in upload
+    /// offset and card-buffer destination.
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
+        if let Some(prev) = self.queued.last_mut()
+            && prev.buffer == buffer
+            && let Some(merged_len) =
+                can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
+        {
+            prev.len = merged_len;
+            prev.pieces += 1;
+            return;
+        }
+        let was_empty = self.queued.is_empty();
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        if was_empty {
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -347,13 +411,11 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-            QUEUED.store(true, Ordering::Release);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
-        QUEUED.store(true, Ordering::Release);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
 }
@@ -555,7 +617,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let Some((want, a)) = wanted else {
+            try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
+            return;
+        };
         match want.make() {
             Some(m) => made = Some(m),
             None => {
@@ -1617,10 +1682,11 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            feed.staging.taken_n(q.arena, q.pieces, number);
         }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())
@@ -1641,10 +1707,11 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
+        QUEUED_BYTES.store(0, Ordering::Relaxed);
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            feed.staging.taken_n(q.arena, q.pieces, number);
         }
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())
@@ -1655,19 +1722,19 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    let copies: Vec<CopyUp> = queued
+    let copies: Vec<CopyRef<'_>> = queued
         .iter()
-        .map(|q| CopyUp {
+        .map(|q| CopyRef {
             class: CopyClass::Heap,
-            to: buffer.clone(),
-            from: q.buffer.clone(),
+            to: &buffer,
+            from: &q.buffer,
             offset: q.offset,
             at: q.at,
             len: q.len,
-            piece_id: 0,
         })
         .collect();
-    host.copy_send(number, &copies);
+    host.copy_send_refs(number, &copies);
+    drop(copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
@@ -1683,4 +1750,22 @@ pub(crate) fn reclaim_idle(keep_idle: usize) {
     let finished = crate::host::finished();
     let reclaimed = feed().staging.reclaim_idle(finished, keep_idle);
     drop(reclaimed);
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::can_coalesce_span;
+
+    #[test]
+    fn coalesces_only_contiguous_same_arena_spans() {
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1280, 128), Some(384));
+        // Different arenas or non-arena buffers never coalesce.
+        assert_eq!(can_coalesce_span(None, 0, 1024, 256, 1, None, 256, 1280, 128), None);
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(1), 256, 1280, 128), None);
+        // Gap in upload offset or destination offset does not coalesce.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 272, 1280, 128), None);
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, 1, Some(0), 256, 1296, 128), None);
+        // Piece count saturation guard.
+        assert_eq!(can_coalesce_span(Some(0), 0, 1024, 256, u32::MAX, Some(0), 256, 1280, 128), None);
+    }
 }

@@ -12,8 +12,9 @@ MiniXS is licensed under **GPL-3.0-or-later** and is a strictly clean-room, sour
 
 ## Targeting the Right Branch
 
-- Open pull requests against **`v2.1`** (active development & release-candidate branch).
-- `main` is updated on major stable milestones via a regular merge commit so GitHub preserves all contributor commit attribution.
+- Open pull requests against **`main`** for bug fixes, stability patches, documentation, and `v2.2.x` maintenance updates.
+- Open pull requests against **`dev/v2.3`** for major architectural features and shader/GPU optimization milestones.
+- Multi-commit feature/release branches are merged via regular merge commits so GitHub preserves all contributor commit attribution.
 
 ## Before Opening a Pull Request
 

@@ -1,10 +1,13 @@
 //! Environment-variable feature flags for experimental post-`v1.1.2` GPU
 //! CPU-overhead fast paths.
 //!
-//! Every flag defaults to **OFF** (safe/known-good path) to prevent upstream
-//! regressions (such as all-black world textures reported in `larp` #285 / #252).
-//! Set `<FLAG>=1` (or `on`/`true`/`yes`) to explicitly opt in for A/B testing
-//! without rebuilding:
+//! High-risk flags (`LARP_OPT_COPY_BATCH`) default to
+//! **OFF** (`=1` to opt in) to prevent upstream regressions (such as all-black
+//! world textures reported in `larp` #285 / #252). Verified flags
+//! (`LARP_FAST_HEAP_TABLES`, `LARP_OPT_VIEW_MIRROR`, `LARP_OPT_LIST_REUSE`,
+//! `LARP_OPT_RELEASE_HELD`, `LARP_OPT_SKIP_UNTOUCHED_LISTS`,
+//! `LARP_OPT_FENCE_WAIT`) default to **ON** (`=0`/`off`/`false` to disable
+//! for A/B testing without rebuilding):
 //! - `LARP_FAST_HEAP_TABLES`: early `(list.id(), heaps)` cache check in
 //!   `draw::State::heap_buffers` and `view_shifts`.
 //! - `LARP_OPT_COPY_BATCH`: unified `small_and_heap_send` + sorted/coalesced
@@ -22,7 +25,7 @@
 use std::sync::OnceLock;
 
 #[inline]
-fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn parse_opt_in_flag(value: Option<&std::ffi::OsStr>) -> bool {
     let Some(raw) = value.and_then(|v| v.to_str()) else {
         return false;
     };
@@ -61,12 +64,13 @@ fn env_bool_default_on(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
-/// Opt-in (`LARP_FAST_HEAP_TABLES=1`): early `(list.id(), heaps)` cache check
-/// in `draw::State::heap_buffers` and `view_shifts`. Default: OFF.
+/// Default ON (`LARP_FAST_HEAP_TABLES=0|off|false` to disable): early
+/// `(list.id(), heaps)` cache check in `draw::State::heap_buffers` and
+/// `view_shifts`.
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
+    env_bool_default_on(&ON, "LARP_FAST_HEAP_TABLES", "fast heap table cache")
 }
 
 /// Opt-in (`LARP_OPT_COPY_BATCH=1`): unified copy-upload batching and
@@ -77,32 +81,41 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
-/// Opt-in (`LARP_OPT_VIEW_MIRROR=1`): descriptor `null_kind` skip, WC
-/// `strides_held` shadowing, and `is_buffer` bitset. Default: OFF.
+/// Default ON (`LARP_OPT_VIEW_MIRROR=0|off|false` to disable): descriptor
+/// `null_kind` skip, WC `strides_held` shadowing, and `is_buffer` bitset.
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
+    env_bool_default_on(&ON, "LARP_OPT_VIEW_MIRROR", "descriptor view mirror fast path")
 }
 
-/// Opt-in (`LARP_OPT_LIST_REUSE=1`): command-list reset/recycle fast path.
-/// Default: OFF.
+/// Default ON (`LARP_OPT_LIST_REUSE=0|off|false` to disable): command-list
+/// reset/recycle fast path.
 #[inline]
 pub(crate) fn opt_list_reuse() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
+    env_bool_default_on(&ON, "LARP_OPT_LIST_REUSE", "command-list reset/recycle fast path")
 }
 
-/// Opt-in (`LARP_OPT_RELEASE_HELD=1`): non-blocking `release_held` + bounded
-/// `larp-reaper` COM drop thread. Default: OFF.
+/// Default ON (`LARP_OPT_RELEASE_HELD=0|off|false` to disable): non-blocking
+/// `release_held` + bounded `larp-reaper` COM drop thread.
 #[inline]
 pub(crate) fn opt_release_held() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool(
+    env_bool_default_on(
         &ON,
         "LARP_OPT_RELEASE_HELD",
         "non-blocking release_held + bounded COM reaper",
     )
+}
+
+/// Default ON (`LARP_OPT_FENCE_WAIT=0|off|false` to disable):
+/// detour the title's busy-wait fence wait (`+0x4FB0AD0`) to a short spin
+/// followed by `WaitOnAddress`, woken by `WakeByAddressAll` in `fence::set`.
+#[inline]
+pub fn opt_fence_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_OPT_FENCE_WAIT", "title fence wait")
 }
 
 /// Default ON (`LARP_OPT_SKIP_UNTOUCHED_LISTS=0|off|false` to disable):
