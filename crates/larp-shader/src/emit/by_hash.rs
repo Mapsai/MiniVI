@@ -362,7 +362,25 @@ pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
+/// `LARP_CLASSIFIER_UINT`: emit the shadow and raster classifiers' packed tile-flag UAV
+/// (`user_data 4, dword 480`) as scalar `R32_UINT` instead of the default `float4` view.
+/// Defaults to `true` on AMD hosts (where tiled shadows and shaded regions require it) and
+/// `false` on NVIDIA / other hosts (where `R32_UINT` breaks tiled shadows and produces coarse
+/// dark shadow blocks on RTX cards, #691; ported from `skuza-oss/vodka` #1159 /
+/// `VGLALALA/vodka`, GPL-3.0-or-later). Set `1`/`on` or `0`/`off` to override; covered by
+/// [`crate::SWITCHES`] and [`rules_for`].
+pub fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| super::lower::parse_bool_env("LARP_CLASSIFIER_UINT"))
+        .unwrap_or_else(super::lower::host_amd)
+}
+
 fn lowering_of(h: u64) -> Lowering {
+    lowering_of_with_uint(h, classifier_uint())
+}
+
+fn lowering_of_with_uint(h: u64, uint_enabled: bool) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -373,8 +391,10 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // The shadow and raster classifiers access packed tile flags through R32_UINT on AMD
+        // hosts; NVIDIA breaks tiled shadows under R32_UINT (vodka #1159 / MiniXS #691).
+        uint_buffer: (uint_enabled
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
 }
@@ -679,5 +699,30 @@ mod tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    /// Only the three shadow/raster classifiers take `uint_buffer`, and only when
+    /// `classifier_uint` is enabled (AMD default or `LARP_CLASSIFIER_UINT=1`).
+    #[test]
+    fn classifier_uint_gates_only_the_three_classifiers() {
+        const CLASSIFIERS: [u64; 3] = [
+            0x9991e29feaa26e3e,
+            0x67353810417f6c19,
+            0x4e9b58cc637d9272,
+        ];
+        for h in CLASSIFIERS {
+            assert_eq!(lowering_of_with_uint(h, false).uint_buffer, None, "{h:016x} off");
+            assert_eq!(
+                lowering_of_with_uint(h, true).uint_buffer,
+                Some((4, 480)),
+                "{h:016x} on"
+            );
+        }
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, true).uint_buffer, None);
+        assert_eq!(lowering_of_with_uint(0x9991e29feaa26e3f, false).uint_buffer, None);
+        assert!(
+            crate::SWITCHES.contains(&"LARP_CLASSIFIER_UINT"),
+            "LARP_CLASSIFIER_UINT must be in SWITCHES so cache keys stay isolated"
+        );
     }
 }

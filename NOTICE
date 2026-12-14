@@ -993,6 +993,13 @@ Upstream Foundations & Attributions
       * `gamingwithhomie/larp` #2095 (`d09d7bbb`), #4916 (`1b239079`), #5918 (`2d9f0628`), #5980 (`5abd782a`), #1837 (`ebee99cf`): RDNA2 bitwise abs/neg, `v_cvt_rpi_i32_f32` exact floor, `image_get_lod` spatial coord count, 16-bit integer / 64-bit double inline float constants, refuse wave-wide widening around `s_barrier` in multi-wave groups, and signed-overflow SCC for `s_add_i32`/`s_sub_i32`/`s_addk_i32` (`crates/larp-shader/src/emit/{mod.rs,lower.rs}`).
       * `skuza-oss/vodka@b4193766` (`v0.6.3`, `skuzadev`): Keep startup menu input responsive when `frame_render_phases_create` is hooked while background workers finish in burst mode, and preserve exact native output resolution for DLSS DLAA (`scale == 1.0`) while keeping 16-pixel tile alignment for scaled modes (`apps/larp/src/hooks.rs`, `crates/larp-gpu/src/{dlss.rs,pipeline.rs}`).
 
+48. skuza-oss/vodka (`#1159`, `18918459`, preserving `VGLALALA/vodka`)
+    - License: GPL-3.0-or-later
+    - Repositories:
+      * https://github.com/skuza-oss/vodka
+    - Contributions (`v2.2.0` NVIDIA tiled-shadow classifier fix):
+      * `skuza-oss/vodka#1159` (`18918459`): Gate `R32_UINT` `uint_buffer` lowering for the three shadow/raster classifier shaders (`0x9991e29feaa26e3e`, `0x67353810417f6c19`, `0x4e9b58cc637d9272`) to AMD hosts by default with `LARP_CLASSIFIER_UINT=0|1` override (`crates/larp-shader/src/emit/by_hash.rs`, `crates/larp-shader/src/lib.rs`, `docs/environment-variables.md`).
+
 Third-Party Code Included in Source Tree
 ----------------------------------------
 
